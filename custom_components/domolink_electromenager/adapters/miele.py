@@ -123,6 +123,13 @@ class MieleAdapter(BaseApplianceAdapter):
                     raise AdapterAuthError(f"Miele authentication failed (HTTP {resp.status})")
                 if resp.status >= 400:
                     text = await resp.text()
+                    if resp.status == 400 and (
+                        "token" in url
+                        or "invalid_client" in text
+                        or "invalid_grant" in text
+                        or "unauthorized" in text.lower()
+                    ):
+                        raise AdapterAuthError(f"Miele authentication failed: {text[:200]}")
                     raise AdapterConnectionError(
                         f"Miele API error {resp.status}: {text[:200]}"
                     )
@@ -180,7 +187,7 @@ class MieleAdapter(BaseApplianceAdapter):
                     "grant_type": "password",
                     "client_id": client_id,
                     "client_secret": client_secret,
-                    "email": username,
+                    "username": username,
                     "password": password,
                     "vg": vg,
                 },

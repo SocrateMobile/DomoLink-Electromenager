@@ -326,6 +326,7 @@ def test_miele_third_party_client_id_and_secret_auth() -> None:
     assert res == {"token": "tp_access_123", "refresh_token": "tp_ref_456"}
     assert adapter._base_url() == "https://api.mcs3.miele.com/v1"
     assert session.calls[0]["data"]["grant_type"] == "password"
+    assert session.calls[0]["data"]["username"] == "user@example.com"
     assert session.calls[0]["data"]["vg"] == "fr-FR"
 
 
