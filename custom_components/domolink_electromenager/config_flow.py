@@ -16,6 +16,8 @@ from .const import (
     BRANDS,
     CONF_API_KEY,
     CONF_BRAND,
+    CONF_CLIENT_ID,
+    CONF_CLIENT_SECRET,
     CONF_DEFAULT_GROUPING,
     CONF_HOST,
     CONF_LOCAL_KEY,
@@ -56,9 +58,12 @@ def _build_auth_schema(brand: str, defaults: dict[str, Any] | None = None) -> vo
             fields[vol.Optional(CONF_USE_LOCAL, default=d.get(CONF_USE_LOCAL, False))] = bool
             fields[vol.Optional(CONF_HOST, default=d.get(CONF_HOST, ""))] = str
     elif auth_type == "oauth_credentials":
-        fields[vol.Required(CONF_USERNAME, default=d.get(CONF_USERNAME, ""))] = str
-        fields[vol.Required(CONF_PASSWORD, default=d.get(CONF_PASSWORD, ""))] = str
+        fields[vol.Optional(CONF_CLIENT_ID, default=d.get(CONF_CLIENT_ID, ""))] = str
+        fields[vol.Optional(CONF_CLIENT_SECRET, default=d.get(CONF_CLIENT_SECRET, ""))] = str
+        fields[vol.Optional(CONF_USERNAME, default=d.get(CONF_USERNAME, ""))] = str
+        fields[vol.Optional(CONF_PASSWORD, default=d.get(CONF_PASSWORD, ""))] = str
         fields[vol.Optional(CONF_TOKEN, default=d.get(CONF_TOKEN, ""))] = str
+        fields[vol.Optional(CONF_REFRESH_TOKEN, default=d.get(CONF_REFRESH_TOKEN, ""))] = str
         fields[vol.Optional(CONF_REGION, default=d.get(CONF_REGION, DEFAULT_REGION))] = str
         if supports_local:
             fields[vol.Optional(CONF_USE_LOCAL, default=d.get(CONF_USE_LOCAL, False))] = bool
@@ -93,7 +98,7 @@ def _extract_account_or_host(user_input: dict[str, Any]) -> str:
         val = str(user_input.get(key, "")).strip()
         if val:
             return val.lower()
-    for key in (CONF_TOKEN, CONF_API_KEY):
+    for key in (CONF_TOKEN, CONF_API_KEY, CONF_CLIENT_ID):
         val = str(user_input.get(key, "")).strip()
         if val:
             return val[:12].lower()

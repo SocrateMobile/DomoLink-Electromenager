@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "domolink_electromenager"
 NAME = "DomoLink Électroménager"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 PANEL_URL_PATH = "domolink-electromenager"
 PANEL_TITLE = "Électroménager"
@@ -16,6 +16,8 @@ CONF_USERNAME = "username"
 CONF_PASSWORD = "password"
 CONF_TOKEN = "token"
 CONF_REFRESH_TOKEN = "refresh_token"
+CONF_CLIENT_ID = "client_id"
+CONF_CLIENT_SECRET = "client_secret"
 CONF_HOST = "host"
 CONF_PORT = "port"
 CONF_API_KEY = "api_key"

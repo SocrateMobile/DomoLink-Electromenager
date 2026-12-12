@@ -12,6 +12,8 @@
         "title": "Connexion à {brand}",
         "description": "Renseignez les identifiants ou jetons requis pour {brand}.",
         "data": {
+          "client_id": "Client ID (3rd Party / OAuth2)",
+          "client_secret": "Client Secret (3rd Party / OAuth2)",
           "username": "Identifiant / Email",
           "password": "Mot de passe",
           "token": "Jeton d'accès (Token / PAT)",

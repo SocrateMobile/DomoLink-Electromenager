@@ -12,6 +12,8 @@
         "title": "Connect to {brand}",
         "description": "Enter the required credentials or tokens for {brand}.",
         "data": {
+          "client_id": "Client ID (3rd Party / OAuth2)",
+          "client_secret": "Client Secret (3rd Party / OAuth2)",
           "username": "Username / Email",
           "password": "Password",
           "token": "Access Token / PAT",

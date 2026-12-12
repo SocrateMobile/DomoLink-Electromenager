@@ -299,6 +299,36 @@ def test_miele_normalization_and_commands() -> None:
     assert session.calls[-1]["json"] == {"processAction": 1}
 
 
+def test_miele_third_party_client_id_and_secret_auth() -> None:
+    session = _MockSession(
+        [
+            (
+                "https://api.mcs3.miele.com/thirdparty/token",
+                _MockResponse(
+                    200,
+                    {"access_token": "tp_access_123", "refresh_token": "tp_ref_456"},
+                ),
+            )
+        ]
+    )
+    adapter = MieleAdapter(
+        session,
+        {
+            "client_id": "452d7da2-0124-4f49-a5a1-0ca79cedbd6c",
+            "client_secret": "secret-xyz",
+            "username": "user@example.com",
+            "password": "secret",
+            "region": "eu",
+        },
+        "e_miele_tp",
+    )
+    res = asyncio.run(adapter.async_authenticate())
+    assert res == {"token": "tp_access_123", "refresh_token": "tp_ref_456"}
+    assert adapter._base_url() == "https://api.mcs3.miele.com/v1"
+    assert session.calls[0]["data"]["grant_type"] == "password"
+    assert session.calls[0]["data"]["vg"] == "fr-FR"
+
+
 def test_hon_mapping_and_mqtt_command_builder() -> None:
     session = _MockSession(
         [

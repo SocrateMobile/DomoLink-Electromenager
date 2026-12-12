@@ -13,9 +13,12 @@ from ..const import (
     CMD_SET_PROGRAM,
     CMD_START,
     CMD_STOP,
+    CONF_CLIENT_ID,
+    CONF_CLIENT_SECRET,
     CONF_HOST,
     CONF_PASSWORD,
     CONF_REFRESH_TOKEN,
+    CONF_REGION,
     CONF_TOKEN,
     CONF_USE_LOCAL,
     CONF_USERNAME,
@@ -24,7 +27,9 @@ from ..models import ApplianceAlert, ApplianceCategory, ApplianceDevice, Consuma
 from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 
 MIELE_API_BASE = "https://rest-eu.domestic.miele-iot.com/v1"
+MIELE_THIRD_PARTY_API_BASE = "https://api.mcs3.miele.com/v1"
 MIELE_OAUTH_URL = "https://api.mcs3.miele.com/oauth/token"
+MIELE_THIRD_PARTY_TOKEN_URL = "https://api.mcs3.miele.com/thirdparty/token"
 MIELE_GIGYA_URL = "https://accounts.eu1.gigya.com/accounts.login"
 
 _STATUS_MAP: dict[int, str] = {
@@ -80,6 +85,8 @@ class MieleAdapter(BaseApplianceAdapter):
             if not host.startswith("http"):
                 host = f"http://{host}"
             return f"{host}/v1"
+        if self.config.get(CONF_CLIENT_ID) and self.config.get(CONF_CLIENT_SECRET):
+            return MIELE_THIRD_PARTY_API_BASE
         return MIELE_API_BASE
 
     def _headers(self) -> dict[str, str]:
@@ -133,13 +140,18 @@ class MieleAdapter(BaseApplianceAdapter):
                 "grant_type": "refresh_token",
                 "refresh_token": refresh_token,
             }
-            if self.config.get("client_id"):
-                form["client_id"] = self.config["client_id"]
-            if self.config.get("client_secret"):
-                form["client_secret"] = self.config["client_secret"]
+            if self.config.get(CONF_CLIENT_ID):
+                form["client_id"] = self.config[CONF_CLIENT_ID]
+            if self.config.get(CONF_CLIENT_SECRET):
+                form["client_secret"] = self.config[CONF_CLIENT_SECRET]
+            token_url = (
+                MIELE_THIRD_PARTY_TOKEN_URL
+                if (self.config.get(CONF_CLIENT_ID) and self.config.get(CONF_CLIENT_SECRET))
+                else MIELE_OAUTH_URL
+            )
             payload = await self._request(
                 "POST",
-                MIELE_OAUTH_URL,
+                token_url,
                 data=form,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
@@ -156,6 +168,35 @@ class MieleAdapter(BaseApplianceAdapter):
 
         username = self.config.get(CONF_USERNAME)
         password = self.config.get(CONF_PASSWORD)
+        client_id = self.config.get(CONF_CLIENT_ID)
+        client_secret = self.config.get(CONF_CLIENT_SECRET)
+        if client_id and client_secret and username and password and not self.config.get(CONF_TOKEN):
+            region = str(self.config.get(CONF_REGION) or "fr-FR")
+            vg = "fr-FR" if region.lower() == "eu" else region
+            payload = await self._request(
+                "POST",
+                MIELE_THIRD_PARTY_TOKEN_URL,
+                data={
+                    "grant_type": "password",
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "email": username,
+                    "password": password,
+                    "vg": vg,
+                },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            access_token = payload.get("access_token")
+            if not access_token:
+                raise AdapterAuthError("Miele 3rd Party login returned no access_token")
+            self.config[CONF_TOKEN] = access_token
+            if payload.get("refresh_token"):
+                self.config[CONF_REFRESH_TOKEN] = payload["refresh_token"]
+            return {
+                CONF_TOKEN: self.config[CONF_TOKEN],
+                CONF_REFRESH_TOKEN: self.config.get(CONF_REFRESH_TOKEN),
+            }
+
         if username and password and not self.config.get(CONF_TOKEN):
             gigya_resp = await self._request(
                 "POST",
