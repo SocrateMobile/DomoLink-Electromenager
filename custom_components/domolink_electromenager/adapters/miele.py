@@ -1,0 +1,394 @@
+"""Miele@home / Miele Domestic IoT adapter."""
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import aiohttp
+
+from ..const import (
+    CMD_PAUSE,
+    CMD_POWER_OFF,
+    CMD_POWER_ON,
+    CMD_SET_PROGRAM,
+    CMD_START,
+    CMD_STOP,
+    CONF_HOST,
+    CONF_PASSWORD,
+    CONF_REFRESH_TOKEN,
+    CONF_TOKEN,
+    CONF_USE_LOCAL,
+    CONF_USERNAME,
+)
+from ..models import ApplianceAlert, ApplianceCategory, ApplianceDevice, ConsumableItem
+from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
+
+MIELE_API_BASE = "https://rest-eu.domestic.miele-iot.com/v1"
+MIELE_OAUTH_URL = "https://api.mcs3.miele.com/oauth/token"
+MIELE_GIGYA_URL = "https://accounts.eu1.gigya.com/accounts.login"
+
+_STATUS_MAP: dict[int, str] = {
+    1: "idle",       # Off
+    2: "idle",       # Stand-by
+    3: "idle",       # Programmed
+    4: "delayed",    # Waiting to start
+    5: "running",    # In use
+    6: "paused",     # Pause
+    7: "finished",   # End
+    8: "error",      # Failure
+    9: "paused",     # Program interrupted
+    10: "idle",      # Idle
+    11: "paused",    # Rinse hold
+    12: "error",     # Service
+    13: "running",   # Superfreezing
+    14: "running",   # Supercooling
+    15: "running",   # Superheating
+    144: "idle",     # Default
+    145: "idle",     # Locked
+    146: "idle",     # Demo
+}
+
+_TYPE_MAP: dict[int, ApplianceCategory] = {
+    1: ApplianceCategory.LAUNDRY,       # Washing machine
+    2: ApplianceCategory.LAUNDRY,       # Tumble dryer
+    7: ApplianceCategory.DISHWASHER,    # Dishwasher
+    12: ApplianceCategory.COOKING,      # Oven
+    13: ApplianceCategory.COOKING,      # Oven microwave
+    14: ApplianceCategory.COOKING,      # Hob
+    15: ApplianceCategory.COOKING,      # Steam oven
+    16: ApplianceCategory.COOKING,      # Microwave
+    17: ApplianceCategory.COFFEE,       # Coffee system
+    18: ApplianceCategory.COOKING,      # Hood
+    19: ApplianceCategory.REFRIGERATION, # Fridge
+    20: ApplianceCategory.REFRIGERATION, # Freezer
+    21: ApplianceCategory.REFRIGERATION, # Fridge/freezer
+    24: ApplianceCategory.LAUNDRY,      # Washer-dryer
+    32: ApplianceCategory.REFRIGERATION, # Wine unit
+}
+
+
+class MieleAdapter(BaseApplianceAdapter):
+    """Adapter for Miele@home cloud (Gigya/OAuth2 + rest-eu.domestic.miele-iot.com) and local."""
+
+    brand_key = "miele"
+    display_name = "Miele"
+    supports_local = True
+
+    def _base_url(self) -> str:
+        if self.config.get(CONF_USE_LOCAL) and self.config.get(CONF_HOST):
+            host = str(self.config[CONF_HOST]).rstrip("/")
+            if not host.startswith("http"):
+                host = f"http://{host}"
+            return f"{host}/v1"
+        return MIELE_API_BASE
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.config.get(CONF_TOKEN, '')}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+
+    async def _request(
+        self,
+        method: str,
+        path_or_url: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        url = (
+            path_or_url
+            if path_or_url.startswith("http")
+            else f"{self._base_url()}{path_or_url}"
+        )
+        req_headers = headers if headers is not None else self._headers()
+        try:
+            async with self.session.request(
+                method,
+                url,
+                json=json_body,
+                data=data,
+                headers=req_headers,
+            ) as resp:
+                if resp.status in (401, 403):
+                    raise AdapterAuthError(f"Miele authentication failed (HTTP {resp.status})")
+                if resp.status >= 400:
+                    text = await resp.text()
+                    raise AdapterConnectionError(
+                        f"Miele API error {resp.status}: {text[:200]}"
+                    )
+                if resp.status == 204:
+                    return {}
+                payload = await resp.json(content_type=None)
+                return payload if isinstance(payload, dict) else {"devices": payload}
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+            raise AdapterConnectionError(f"Miele connection error: {err}") from err
+
+    async def async_authenticate(self) -> dict[str, Any] | None:
+        refresh_token = self.config.get(CONF_REFRESH_TOKEN)
+        if refresh_token:
+            form: dict[str, Any] = {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            }
+            if self.config.get("client_id"):
+                form["client_id"] = self.config["client_id"]
+            if self.config.get("client_secret"):
+                form["client_secret"] = self.config["client_secret"]
+            payload = await self._request(
+                "POST",
+                MIELE_OAUTH_URL,
+                data=form,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            access_token = payload.get("access_token")
+            if not access_token:
+                raise AdapterAuthError("Miele OAuth2 refresh returned no access_token")
+            self.config[CONF_TOKEN] = access_token
+            if payload.get("refresh_token"):
+                self.config[CONF_REFRESH_TOKEN] = payload["refresh_token"]
+            return {
+                CONF_TOKEN: self.config[CONF_TOKEN],
+                CONF_REFRESH_TOKEN: self.config.get(CONF_REFRESH_TOKEN),
+            }
+
+        username = self.config.get(CONF_USERNAME)
+        password = self.config.get(CONF_PASSWORD)
+        if username and password and not self.config.get(CONF_TOKEN):
+            gigya_resp = await self._request(
+                "POST",
+                MIELE_GIGYA_URL,
+                data={
+                    "loginID": username,
+                    "password": password,
+                    "apiKey": self.config.get("gigya_api_key", ""),
+                },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            if gigya_resp.get("errorCode", 0) != 0:
+                raise AdapterAuthError(
+                    f"Miele Gigya login failed: {gigya_resp.get('errorMessage', 'unknown')}"
+                )
+            session_token = (
+                gigya_resp.get("sessionInfo", {}).get("sessionToken")
+                or gigya_resp.get("access_token")
+            )
+            if not session_token:
+                raise AdapterAuthError("Miele Gigya login returned no session token")
+            self.config[CONF_TOKEN] = session_token
+            return {CONF_TOKEN: session_token}
+
+        if not self.config.get(CONF_TOKEN):
+            raise AdapterAuthError("Missing Miele credentials or OAuth token")
+        return None
+
+    async def async_fetch_appliances(self) -> list[ApplianceDevice]:
+        payload = await self._request("GET", "/devices")
+        devices: list[ApplianceDevice] = []
+        for device_id, raw in payload.items():
+            if not isinstance(raw, dict):
+                continue
+            devices.append(self.normalize_appliance(str(device_id), raw))
+        return devices
+
+    def normalize_appliance(
+        self,
+        device_id: str,
+        raw: dict[str, Any],
+    ) -> ApplianceDevice:
+        ident = raw.get("ident", {})
+        type_info = ident.get("type", {})
+        type_raw = type_info.get("value_raw")
+        type_loc = str(type_info.get("value_localized") or "")
+        category = (
+            _TYPE_MAP.get(int(type_raw))
+            if isinstance(type_raw, int)
+            else None
+        ) or self.infer_category(type_loc)
+
+        state_block = raw.get("state", {})
+        status_block = state_block.get("status", {})
+        status_raw = status_block.get("value_raw")
+        state = (
+            _STATUS_MAP.get(int(status_raw), "idle")
+            if isinstance(status_raw, int)
+            else self.normalize_state(status_block.get("value_localized"))
+        )
+        if state_block.get("signalFailure") is True:
+            state = "error"
+
+        program_id = state_block.get("programID", {})
+        program_name = program_id.get("value_localized") or program_id.get("key_localized")
+        phase_block = state_block.get("programPhase", {})
+        program_phase = phase_block.get("value_localized")
+        anti_crease = (
+            phase_block.get("value_raw") == 260
+            or "anticrease" in str(program_phase or "").lower().replace("-", "").replace(" ", "")
+        )
+
+        remaining_s = self._hm_to_seconds(state_block.get("remainingTime"))
+        elapsed_s = self._hm_to_seconds(state_block.get("elapsedTime"))
+        delay_s = self._hm_to_seconds(state_block.get("startTime"))
+
+        target_temp = self._decode_miele_temp(state_block.get("targetTemperature"))
+        current_temp = self._decode_miele_temp(state_block.get("temperature"))
+
+        spin_raw = state_block.get("spinningSpeed", {}).get("value_raw")
+        spin_speed = f"{spin_raw} rpm" if isinstance(spin_raw, int) and spin_raw > 0 else None
+        dryness = state_block.get("dryingStep", {}).get("value_localized")
+
+        remote = state_block.get("remoteEnable", {})
+        remote_start_ready: bool | None = None
+        if remote:
+            remote_start_ready = bool(
+                remote.get("fullRemoteControl") or remote.get("mobileStart")
+            )
+
+        eco = state_block.get("ecoFeedback") or {}
+        energy_kwh = None
+        if isinstance(eco, dict):
+            cur_energy = eco.get("currentEnergyConsumption") or eco.get(
+                "ECO_FEEDBACK_ENERGY_CONSUMPTION"
+            )
+            if isinstance(cur_energy, dict):
+                energy_kwh = cur_energy.get("value")
+            elif isinstance(cur_energy, (int, float)):
+                energy_kwh = float(cur_energy)
+
+        water_l = None
+        if isinstance(eco, dict):
+            cur_water = eco.get("currentWaterConsumption")
+            if isinstance(cur_water, dict):
+                water_l = cur_water.get("value")
+
+        consumables: list[ConsumableItem] = []
+        # TwinDos consumables
+        twindos = raw.get("twinDos") or state_block.get("twinDos") or {}
+        for idx, key in enumerate(("phase1", "phase2"), start=1):
+            val = twindos.get(key)
+            if val is None:
+                val = state_block.get(f"twinDosPhase{idx}")
+            if val is not None:
+                consumables.append(
+                    self.build_consumable(f"twindos_{idx}", f"TwinDos Phase {idx}", int(val))
+                )
+
+        # Air filter saturation
+        air_sat = (
+            state_block.get("AIR_FILTER_SATURATION")
+            if state_block.get("AIR_FILTER_SATURATION") is not None
+            else raw.get("airFilterSaturation")
+        )
+        if air_sat is not None:
+            remaining_filter = max(0, 100 - int(air_sat))
+            consumables.append(
+                self.build_consumable("air_filter", "Filtre à air", remaining_filter, resettable=True)
+            )
+
+        alerts: list[ApplianceAlert] = []
+        if state_block.get("signalFailure"):
+            alerts.append(self.build_alert("miele_failure", "critical", "Défaut appareil Miele"))
+        if state_block.get("signalInfo"):
+            alerts.append(self.build_alert("miele_info", "info", "Information appareil Miele"))
+
+        light_val = state_block.get("light")
+        is_on = status_raw not in (1, 2) if isinstance(status_raw, int) else None
+
+        return ApplianceDevice(
+            uid=self.make_uid(device_id),
+            entry_id=self.entry_id,
+            native_id=device_id,
+            brand=self.brand_key,
+            brand_display=self.display_name,
+            adapter=self.__class__.__name__,
+            model=str(ident.get("deviceIdentLabel", {}).get("techType") or type_loc),
+            name=str(ident.get("deviceName") or type_loc or device_id),
+            category=category,
+            connection_mode="local" if self.config.get(CONF_USE_LOCAL) and self.config.get(CONF_HOST) else "cloud_rest",
+            online=status_raw != 255,
+            state=state,
+            program_name=program_name,
+            program_phase=program_phase,
+            remaining_seconds=remaining_s,
+            elapsed_seconds=elapsed_s,
+            delay_start_seconds=delay_s,
+            target_temp=target_temp,
+            current_temp=current_temp,
+            spin_speed=spin_speed,
+            dryness_level=dryness,
+            supports_power=True,
+            is_on=is_on,
+            supports_start_pause=True,
+            supports_stop=True,
+            remote_start_ready=remote_start_ready,
+            door_open=state_block.get("signalDoor"),
+            energy_kwh_cycle=float(energy_kwh) if energy_kwh is not None else None,
+            water_l_cycle=float(water_l) if water_l is not None else None,
+            consumables=consumables,
+            alerts=alerts,
+            extra={
+                "anti_crease": anti_crease,
+                "light": light_val,
+                "eco_feedback": eco,
+            },
+        )
+
+    @staticmethod
+    def _hm_to_seconds(hm: Any) -> int | None:
+        if not isinstance(hm, list) or len(hm) < 2:
+            return None
+        try:
+            hours, minutes = int(hm[0]), int(hm[1])
+            if hours < 0 or minutes < 0:
+                return None
+            return hours * 3600 + minutes * 60
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _decode_miele_temp(temp_list: Any) -> float | None:
+        if not isinstance(temp_list, list) or not temp_list:
+            return None
+        first = temp_list[0]
+        if not isinstance(first, dict):
+            return None
+        raw_val = first.get("value_raw")
+        if raw_val is None or raw_val == -32768:
+            return None
+        return round(float(raw_val) / 100.0, 1)
+
+    async def async_execute_command(
+        self,
+        appliance_id: str,
+        command: str,
+        params: dict[str, Any] | None = None,
+    ) -> None:
+        params = params or {}
+        cmd_upper = command.upper()
+        if command == CMD_START or cmd_upper == "START":
+            body: dict[str, Any] = {"processAction": 1}
+        elif command == CMD_PAUSE or cmd_upper == "PAUSE":
+            body = {"processAction": 2}
+        elif command == CMD_STOP or cmd_upper == "STOP":
+            body = {"processAction": 3}
+        elif command == CMD_POWER_ON:
+            body = {"powerOn": True}
+        elif command == CMD_POWER_OFF:
+            body = {"powerOff": True}
+        elif cmd_upper in ("LIGHT_ON", "LIGHT_OFF"):
+            body = {"light": 1 if cmd_upper == "LIGHT_ON" else 2}
+        elif cmd_upper == "REMOTE_START_ACTIVATE":
+            body = {"processAction": 1}
+        elif command == CMD_SET_PROGRAM:
+            await self._request(
+                "PUT",
+                f"/devices/{appliance_id}/programs",
+                json_body={"programId": params.get("program")},
+            )
+            return
+        else:
+            raise ValueError(f"Unsupported Miele command: {command}")
+
+        await self._request("PUT", f"/devices/{appliance_id}/actions", json_body=body)

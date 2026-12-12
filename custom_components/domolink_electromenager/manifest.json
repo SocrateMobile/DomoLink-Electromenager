@@ -1,0 +1,13 @@
+{
+  "domain": "domolink_electromenager",
+  "name": "DomoLink Électroménager",
+  "codeowners": ["@SocrateMobile"],
+  "config_flow": true,
+  "dependencies": ["frontend", "http"],
+  "documentation": "https://github.com/SocrateMobile/DomoLink-Electromenager",
+  "integration_type": "hub",
+  "iot_class": "cloud_push",
+  "issue_tracker": "https://github.com/SocrateMobile/DomoLink-Electromenager/issues",
+  "requirements": ["aiohttp>=3.9.0"],
+  "version": "1.0.0"
+}

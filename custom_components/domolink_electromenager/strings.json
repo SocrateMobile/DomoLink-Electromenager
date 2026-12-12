@@ -1,0 +1,50 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "DomoLink Électroménager",
+        "description": "Sélectionnez la marque ou l'écosystème de vos appareils électroménagers.",
+        "data": {
+          "brand": "Marque / Écosystème"
+        }
+      },
+      "auth": {
+        "title": "Connexion à {brand}",
+        "description": "Renseignez les identifiants ou jetons requis pour {brand}.",
+        "data": {
+          "username": "Identifiant / Email",
+          "password": "Mot de passe",
+          "token": "Jeton d'accès (Token / PAT)",
+          "refresh_token": "Jeton de rafraîchissement (Refresh Token)",
+          "api_key": "Clé API",
+          "host": "Adresse IP / Hôte local",
+          "local_key": "Clé locale / BLID",
+          "region": "Région (eu, us, ap...)",
+          "otp_code": "Code 2FA / OTP (optionnel)",
+          "use_local": "Privilégier la connexion locale"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Authentification refusée. Vérifiez vos identifiants ou jetons.",
+      "cannot_connect": "Impossible de joindre le service ou l'appareil.",
+      "unknown": "Erreur inattendue lors de la connexion."
+    },
+    "abort": {
+      "already_configured": "Ce compte ou cet appareil est déjà configuré."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Options DomoLink Électroménager",
+        "description": "Configurez la fréquence de rafraîchissement et le panneau latéral.",
+        "data": {
+          "poll_interval": "Intervalle de rafraîchissement (secondes)",
+          "show_sidebar_panel": "Afficher le panneau dans la barre latérale",
+          "default_grouping": "Regroupement par défaut dans le tableau de bord"
+        }
+      }
+    }
+  }
+}

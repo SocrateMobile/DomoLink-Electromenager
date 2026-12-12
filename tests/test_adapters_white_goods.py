@@ -1,0 +1,708 @@
+"""Unit tests for the 9 white-goods & ecosystem adapters."""
+from __future__ import annotations
+
+import asyncio
+import sys
+import types
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# Stub package hierarchy so importing adapters does not execute Home Assistant __init__.py
+for pkg_name, pkg_path in (
+    ("custom_components", ROOT / "custom_components"),
+    ("custom_components.domolink_electromenager", ROOT / "custom_components" / "domolink_electromenager"),
+    ("custom_components.domolink_electromenager.adapters", ROOT / "custom_components" / "domolink_electromenager" / "adapters"),
+):
+    if pkg_name not in sys.modules:
+        mod = types.ModuleType(pkg_name)
+        mod.__path__ = [str(pkg_path)]
+        sys.modules[pkg_name] = mod
+
+from custom_components.domolink_electromenager.adapters.base import (  # noqa: E402
+    AdapterAuthError,
+    AdapterConnectionError,
+    BaseApplianceAdapter,
+)
+from custom_components.domolink_electromenager.adapters.connectlife import (  # noqa: E402
+    ConnectLifeAdapter,
+)
+from custom_components.domolink_electromenager.adapters.electrolux import (  # noqa: E402
+    ElectroluxAdapter,
+)
+from custom_components.domolink_electromenager.adapters.home_connect import (  # noqa: E402
+    HomeConnectAdapter,
+)
+from custom_components.domolink_electromenager.adapters.homewhiz import (  # noqa: E402
+    HomeWhizAdapter,
+)
+from custom_components.domolink_electromenager.adapters.hon import (  # noqa: E402
+    HonAdapter,
+)
+from custom_components.domolink_electromenager.adapters.lg_thinq import (  # noqa: E402
+    LgThinqAdapter,
+)
+from custom_components.domolink_electromenager.adapters.miele import (  # noqa: E402
+    MieleAdapter,
+)
+from custom_components.domolink_electromenager.adapters.smartthings import (  # noqa: E402
+    SmartThingsAdapter,
+)
+from custom_components.domolink_electromenager.adapters.whirlpool import (  # noqa: E402
+    WhirlpoolAdapter,
+)
+from custom_components.domolink_electromenager.const import (  # noqa: E402
+    CMD_PAUSE,
+    CMD_POWER_OFF,
+    CMD_POWER_ON,
+    CMD_SET_CHILD_LOCK,
+    CMD_SET_DELAY_START,
+    CMD_SET_PROGRAM,
+    CMD_SET_TEMPERATURE,
+    CMD_START,
+    CMD_STOP,
+)
+from custom_components.domolink_electromenager.models import ApplianceCategory  # noqa: E402
+
+
+class _MockResponse:
+    def __init__(self, status: int = 200, payload: Any = None, text_body: str = "") -> None:
+        self.status = status
+        self._payload = payload if payload is not None else {}
+        self._text = text_body
+
+    async def __aenter__(self) -> _MockResponse:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        return None
+
+    async def json(self, content_type: Any = None) -> Any:
+        return self._payload
+
+    async def text(self) -> str:
+        return self._text
+
+
+class _MockSession:
+    def __init__(self, routes: list[tuple[str, _MockResponse]] | Exception) -> None:
+        self._routes = routes
+        self.calls: list[dict[str, Any]] = []
+
+    def request(self, method: str, url: str, **kwargs: Any) -> _MockResponse:
+        self.calls.append({"method": method, "url": url, **kwargs})
+        if isinstance(self._routes, Exception):
+            raise self._routes
+        for needle, resp in self._routes:
+            if needle in url:
+                return resp
+        return _MockResponse(status=200, payload={})
+
+
+def test_adapter_metadata_and_inheritance() -> None:
+    expected = [
+        (HomeConnectAdapter, "home_connect", True),
+        (MieleAdapter, "miele", True),
+        (HonAdapter, "hon", False),
+        (WhirlpoolAdapter, "whirlpool", False),
+        (HomeWhizAdapter, "homewhiz", True),
+        (ElectroluxAdapter, "electrolux", True),
+        (ConnectLifeAdapter, "connectlife", False),
+        (SmartThingsAdapter, "smartthings", True),
+        (LgThinqAdapter, "lg_thinq", True),
+    ]
+    for cls, brand_key, supports_local in expected:
+        assert issubclass(cls, BaseApplianceAdapter)
+        assert cls.brand_key == brand_key
+        assert cls.supports_local is supports_local
+
+
+def test_auth_and_connection_errors_across_adapters() -> None:
+    adapters = [
+        (HomeConnectAdapter, {"token": "t", "refresh_token": "rt"}),
+        (MieleAdapter, {"token": "t", "refresh_token": "rt"}),
+        (HonAdapter, {"username": "u", "password": "p"}),
+        (WhirlpoolAdapter, {"username": "u", "password": "p"}),
+        (HomeWhizAdapter, {"username": "u", "password": "p"}),
+        (ElectroluxAdapter, {"token": "t", "refresh_token": "rt"}),
+        (ConnectLifeAdapter, {"username": "u", "password": "p"}),
+        (SmartThingsAdapter, {"token": "t", "refresh_token": "rt"}),
+        (LgThinqAdapter, {"token": "t", "refresh_token": "rt"}),
+    ]
+    for cls, cfg in adapters:
+        session_401 = _MockSession([("", _MockResponse(status=401))])
+        adapter_401 = cls(session_401, cfg, "entry_1")
+        with pytest.raises(AdapterAuthError):
+            asyncio.run(adapter_401.async_authenticate())
+
+        session_net = _MockSession(aiohttp.ClientError("network down"))
+        adapter_net = cls(session_net, cfg, "entry_1")
+        with pytest.raises(AdapterConnectionError):
+            asyncio.run(adapter_net.async_authenticate())
+
+
+def test_home_connect_normalization_and_commands() -> None:
+    session = _MockSession(
+        [
+            (
+                "/homeappliances/BOSCH-WM-1/status",
+                _MockResponse(
+                    200,
+                    {
+                        "data": {
+                            "status": [
+                                {"key": "BSH.Common.Status.OperationState", "value": "BSH.Common.EnumType.OperationState.Run"},
+                                {"key": "BSH.Common.Status.DoorState", "value": "BSH.Common.EnumType.DoorState.Locked"},
+                                {"key": "BSH.Common.Status.RemoteControlActive", "value": True},
+                                {"key": "BSH.Common.Status.RemoteControlStartAllowed", "value": True},
+                                {"key": "LaundryCare.Washer.Status.IDos1Level", "value": 80},
+                            ]
+                        }
+                    },
+                ),
+            ),
+            (
+                "/homeappliances/BOSCH-WM-1/programs/active",
+                _MockResponse(
+                    200,
+                    {
+                        "data": {
+                            "key": "LaundryCare.Washer.Program.Cotton",
+                            "options": [
+                                {"key": "BSH.Common.Option.RemainingProgramTime", "value": 2400},
+                                {"key": "BSH.Common.Option.ProgramProgress", "value": 45},
+                                {"key": "LaundryCare.Washer.Option.Temperature", "value": "LaundryCare.Washer.EnumType.Temperature.GC40"},
+                                {"key": "LaundryCare.Washer.Option.SpinSpeed", "value": "LaundryCare.Washer.EnumType.SpinSpeed.RPM1400"},
+                            ],
+                        }
+                    },
+                ),
+            ),
+            (
+                "/homeappliances/BOSCH-WM-1/settings",
+                _MockResponse(
+                    200,
+                    {
+                        "data": {
+                            "settings": [
+                                {"key": "BSH.Common.Setting.PowerState", "value": "BSH.Common.EnumType.PowerState.On"},
+                                {"key": "BSH.Common.Setting.ChildLock", "value": False},
+                            ]
+                        }
+                    },
+                ),
+            ),
+            (
+                "/homeappliances",
+                _MockResponse(
+                    200,
+                    {
+                        "data": {
+                            "homeappliances": [
+                                {"haId": "BOSCH-WM-1", "name": "Lave-linge Bosch", "type": "Washer", "vib": "WAX32", "connected": True}
+                            ]
+                        }
+                    },
+                ),
+            ),
+        ]
+    )
+    adapter = HomeConnectAdapter(session, {"token": "hc_tok"}, "e1")
+    devices = asyncio.run(adapter.async_fetch_appliances())
+    assert len(devices) == 1
+    dev = devices[0]
+    assert dev.category == ApplianceCategory.LAUNDRY
+    assert dev.state == "running"
+    assert dev.program_name == "Cotton"
+    assert dev.remaining_seconds == 2400
+    assert dev.progress_pct == 45
+    assert dev.target_temp == 40.0
+    assert dev.spin_speed == "RPM1400"
+    assert dev.remote_start_ready is True
+    assert dev.door_open is False
+    assert dev.consumables[0].key == "idos_1"
+
+    # Also test CoffeeMaker / Dishcare / Cooking / Refrigeration normalization
+    coffee = adapter.normalize_appliance(
+        {"haId": "CF1", "type": "CoffeeMaker", "name": "Barista"},
+        status_items=[
+            {"key": "ConsumerProducts.CoffeeMaker.Status.WaterTankEmpty", "value": True},
+            {"key": "ConsumerProducts.CoffeeMaker.Status.BeanContainerEmpty", "value": True},
+        ],
+    )
+    assert coffee.category == ApplianceCategory.COFFEE
+    assert len(coffee.alerts) == 2
+
+    asyncio.run(adapter.async_execute_command("BOSCH-WM-1", CMD_PAUSE))
+    asyncio.run(adapter.async_execute_command("BOSCH-WM-1", CMD_POWER_OFF))
+    assert any("PauseProgram" in c["url"] for c in session.calls)
+    assert any("PowerState" in c["url"] for c in session.calls)
+
+
+def test_miele_normalization_and_commands() -> None:
+    session = _MockSession(
+        [
+            (
+                "/devices",
+                _MockResponse(
+                    200,
+                    {
+                        "000123": {
+                            "ident": {
+                                "type": {"value_raw": 1, "value_localized": "Washing machine"},
+                                "deviceName": "Miele W1",
+                                "deviceIdentLabel": {"techType": "WWV980"},
+                            },
+                            "state": {
+                                "status": {"value_raw": 5, "value_localized": "Running"},
+                                "programID": {"value_localized": "Cottons"},
+                                "programPhase": {"value_raw": 260, "value_localized": "Anti-crease"},
+                                "remainingTime": [1, 15],
+                                "targetTemperature": [{"value_raw": 4000}],
+                                "spinningSpeed": {"value_raw": 1600},
+                                "remoteEnable": {"fullRemoteControl": True, "mobileStart": True},
+                                "ecoFeedback": {"ECO_FEEDBACK_ENERGY_CONSUMPTION": {"value": 0.85}},
+                                "AIR_FILTER_SATURATION": 80,
+                                "twinDosPhase1": 72,
+                                "twinDosPhase2": 64,
+                            },
+                        }
+                    },
+                ),
+            )
+        ]
+    )
+    adapter = MieleAdapter(session, {"token": "miele_tok"}, "e2")
+    devices = asyncio.run(adapter.async_fetch_appliances())
+    assert len(devices) == 1
+    dev = devices[0]
+    assert dev.category == ApplianceCategory.LAUNDRY
+    assert dev.state == "running"
+    assert dev.remaining_seconds == 4500
+    assert dev.target_temp == 40.0
+    assert dev.remote_start_ready is True
+    assert dev.energy_kwh_cycle == 0.85
+    assert dev.extra["anti_crease"] is True
+    keys = {c.key for c in dev.consumables}
+    assert {"twindos_1", "twindos_2", "air_filter"} <= keys
+
+    asyncio.run(adapter.async_execute_command("000123", "START"))
+    asyncio.run(adapter.async_execute_command("000123", "LIGHT_ON"))
+    asyncio.run(adapter.async_execute_command("000123", "REMOTE_START_ACTIVATE"))
+    assert session.calls[-2]["json"] == {"light": 1}
+    assert session.calls[-1]["json"] == {"processAction": 1}
+
+
+def test_hon_mapping_and_mqtt_command_builder() -> None:
+    session = _MockSession(
+        [
+            (
+                "/commands/v1/appliance",
+                _MockResponse(
+                    200,
+                    {
+                        "payload": {
+                            "appliances": [
+                                {"macAddress": "AA:BB:CC:11:22:33", "applianceTypeName": "WM", "nickName": "Candy Washer"},
+                                {"macAddress": "AA:BB:CC:11:22:44", "applianceTypeName": "WC", "nickName": "Haier Wine"},
+                                {"macAddress": "AA:BB:CC:11:22:55", "applianceTypeName": "AP", "nickName": "Hoover Purifier"},
+                            ]
+                        }
+                    },
+                ),
+            ),
+            (
+                "/commands/v1/context",
+                _MockResponse(
+                    200,
+                    {
+                        "payload": {
+                            "lastConnEvent": {"category": "CONNECTED"},
+                            "shadow": {
+                                "parameters": {
+                                    "machMode": {"parNewVal": "2"},
+                                    "prCode": {"parNewVal": "4"},
+                                    "tempSelZ1": {"parNewVal": "40"},
+                                    "quickModeZ1": {"parNewVal": "1"},
+                                    "remainingTimeMM": {"parNewVal": "50"},
+                                }
+                            },
+                        }
+                    },
+                ),
+            ),
+        ]
+    )
+    adapter = HonAdapter(session, {"token": "hon_tok"}, "e3")
+    devices = asyncio.run(adapter.async_fetch_appliances())
+    assert [d.category for d in devices] == [
+        ApplianceCategory.LAUNDRY,
+        ApplianceCategory.REFRIGERATION,
+        ApplianceCategory.AIR_TREATMENT,
+    ]
+    assert devices[0].state == "running"
+    assert devices[0].target_temp == 40.0
+    assert devices[0].extra["quick_mode_z1"] == "1"
+
+    mqtt_cmd = adapter.build_mqtt_command(
+        "AA:BB:CC:11:22:33",
+        CMD_SET_PROGRAM,
+        {"prCode": 7, "tempSelZ1": 60, "quickModeZ1": 1},
+    )
+    assert mqtt_cmd["protocolType"] == "MQTT"
+    assert mqtt_cmd["parameters"]["prCode"] == 7
+    assert mqtt_cmd["parameters"]["tempSelZ1"] == 60
+    assert mqtt_cmd["parameters"]["quickModeZ1"] == 1
+
+    asyncio.run(adapter.async_execute_command("AA:BB:CC:11:22:33", CMD_STOP))
+    assert session.calls[-1]["json"]["cmdName"] == "stopProgram"
+
+
+def test_whirlpool_normalization_and_commands() -> None:
+    session = _MockSession(
+        [
+            (
+                "/api/v1/appliance/all/account/acc1",
+                _MockResponse(
+                    200,
+                    {
+                        "appliances": [
+                            {
+                                "SAID": "WPR123",
+                                "APPLIANCE_TYPE": "AirConditioner",
+                                "APPLIANCE_NAME": "Salon AC",
+                                "MODEL_NO": "SPIW312",
+                            }
+                        ]
+                    },
+                ),
+            ),
+            (
+                "/api/v1/appliance/data/WPR123",
+                _MockResponse(
+                    200,
+                    {
+                        "attributes": {
+                            "Online": {"value": "1"},
+                            "Sys_OpStatus": {"value": "2"},
+                            "ControlLock": {"value": "1"},
+                            "HandoffCompatibility": {"value": "true"},
+                            "LocalKitchenTimer": {"value": "1"},
+                            "KitchenTimer_TimeRemaining": {"value": "300"},
+                            "AirConditioner_FilterStatus": {"value": "20"},
+                            "AirConditioner_OpSetTargetTemp": {"value": "22"},
+                            "AirConditioner_Temp": {"value": "24.5"},
+                        }
+                    },
+                ),
+            ),
+        ]
+    )
+    adapter = WhirlpoolAdapter(session, {"token": "whr_tok", "account_id": "acc1"}, "e4")
+    devices = asyncio.run(adapter.async_fetch_appliances())
+    assert len(devices) == 1
+    dev = devices[0]
+    assert dev.category == ApplianceCategory.AIR_TREATMENT
+    assert dev.state == "running"
+    assert dev.child_lock is True
+    assert dev.extra["handoff_compatibility"] == "true"
+    assert dev.extra["local_kitchen_timer"]["remaining_seconds"] == 300
+    assert dev.consumables[0].key == "ac_filter"
+    assert dev.consumables[0].remaining_pct == 20
+
+    asyncio.run(adapter.async_execute_command("WPR123", CMD_SET_CHILD_LOCK, {"enabled": False}))
+    assert session.calls[-1]["json"]["command"] == {"ControlLock": "0"}
+
+
+def test_homewhiz_byte_array_autodose_and_energy() -> None:
+    wfa = [0] * 55
+    wfa[35] = 20  # running
+    wfa[36] = 3   # program 3
+    wfa[37] = 40  # temp 40
+    wfa[38] = 12  # 1200 rpm
+    wfa[39] = 1   # 1h
+    wfa[40] = 30  # 30m
+    wfa[45] = 75  # AutoDose detergent
+    wfa[46] = 50  # AutoDose softener
+    wfa[48] = 1   # child lock
+
+    session = _MockSession(
+        [
+            (
+                "/api/v1/appliances/HW-1/status",
+                _MockResponse(200, {"data": {"connected": True, "wfa": wfa}}),
+            ),
+            (
+                "energymanagementapi.arcelikiot.com",
+                _MockResponse(200, {"data": {"cycleKwh": 0.92, "totalKwh": 124.5, "powerW": 1850}}),
+            ),
+            (
+                "/api/v1/appliances",
+                _MockResponse(200, {"data": [{"applianceId": "HW-1", "applianceType": "WASHER", "name": "Beko Washer"}]}),
+            ),
+        ]
+    )
+    adapter = HomeWhizAdapter(session, {"token": "hw_tok"}, "e5")
+    devices = asyncio.run(adapter.async_fetch_appliances())
+    assert len(devices) == 1
+    dev = devices[0]
+    assert dev.category == ApplianceCategory.LAUNDRY
+    assert dev.state == "running"
+    assert dev.remaining_seconds == 5400
+    assert dev.target_temp == 40.0
+    assert dev.spin_speed == "1200 rpm"
+    assert dev.child_lock is True
+    assert dev.power_w == 1850.0
+    assert dev.energy_kwh_cycle == 0.92
+    assert {c.key for c in dev.consumables} == {"autodose_detergent", "autodose_softener"}
+
+
+def test_electrolux_hacl_oven_and_fridge_filters() -> None:
+    session = _MockSession(
+        [
+            (
+                "/api/v1/appliances/ELX-OV-1/state",
+                _MockResponse(
+                    200,
+                    {
+                        "properties": {
+                            "reported": {
+                                "applianceState": "RUNNING",
+                                "connectivityState": "connected",
+                                "targetTemperatureC": 200,
+                                "displayTemperatureC": 185,
+                                "timeToEnd": 1200,
+                            }
+                        },
+                        "hacl": [
+                            {"propertyName": "OVEN_FUNCTION_CURRENT_PHASE", "stringValue": "PREHEATING"},
+                            {"propertyName": "airFilterState", "numberValue": 65},
+                            {"propertyName": "waterFilterState", "numberValue": 10},
+                            {"propertyName": "humidityFilterState", "numberValue": 80},
+                        ],
+                    },
+                ),
+            ),
+            (
+                "/api/v1/appliances",
+                _MockResponse(
+                    200,
+                    {
+                        "appliances": [
+                            {"applianceId": "ELX-OV-1", "applianceData": {"applianceType": "OVEN", "applianceName": "AEG SteamBake"}}
+                        ]
+                    },
+                ),
+            ),
+        ]
+    )
+    adapter = ElectroluxAdapter(session, {"token": "elx_tok", "api_key": "k1"}, "e6")
+    devices = asyncio.run(adapter.async_fetch_appliances())
+    assert len(devices) == 1
+    dev = devices[0]
+    assert dev.category == ApplianceCategory.COOKING
+    assert dev.state == "running"
+    assert dev.program_phase == "PREHEATING"
+    assert dev.target_temp == 200.0
+    assert dev.current_temp == 185.0
+    assert {c.key for c in dev.consumables} == {"air_filter", "water_filter", "humidity_filter"}
+
+    asyncio.run(adapter.async_execute_command("ELX-OV-1", CMD_SET_TEMPERATURE, {"temperature": 220}))
+    assert session.calls[-1]["json"] == {"targetTemperatureC": 220}
+
+
+def test_connectlife_3zone_wine_cooler_and_autodose() -> None:
+    session = _MockSession(
+        [
+            (
+                "/api/v1/appliance",
+                _MockResponse(
+                    200,
+                    {
+                        "appliances": [
+                            {
+                                "puid": "CL-WC-1",
+                                "deviceTypeCode": "WineCooler",
+                                "deviceNickName": "Cave Hisense",
+                                "offlineState": 0,
+                                "statusList": {
+                                    "RunningState": "running",
+                                    "Zone1TargetTemp": 12,
+                                    "Zone1CurrentTemp": 12.2,
+                                    "Zone1Humidity": 70,
+                                    "Zone2TargetTemp": 7,
+                                    "Zone2CurrentTemp": 7.1,
+                                    "Zone2Humidity": 65,
+                                    "Zone3TargetTemp": 16,
+                                    "Zone3CurrentTemp": 15.9,
+                                    "Zone3Humidity": 72,
+                                    "FlatPeak": True,
+                                    "GridRelief": False,
+                                },
+                            },
+                            {
+                                "puid": "CL-DW-1",
+                                "deviceTypeCode": "Dishwasher",
+                                "deviceNickName": "ASKO LV",
+                                "offlineState": 0,
+                                "statusList": {
+                                    "RunningState": "delayed",
+                                    "DishwasherAutodoseQuantity": 42,
+                                    "DryerSmartDelay": 90,
+                                },
+                            },
+                        ]
+                    },
+                ),
+            )
+        ]
+    )
+    adapter = ConnectLifeAdapter(session, {"token": "cl_tok"}, "e7")
+    devices = asyncio.run(adapter.async_fetch_appliances())
+    assert len(devices) == 2
+    wc, dw = devices
+    assert wc.category == ApplianceCategory.REFRIGERATION
+    assert len(wc.extra["zones"]) == 3
+    assert wc.extra["zones"][1]["target_temp"] == 7.0
+    assert wc.extra["flat_peak"] is True
+    assert dw.category == ApplianceCategory.DISHWASHER
+    assert dw.consumables[0].remaining_pct == 42
+    assert dw.delay_start_seconds == 5400
+
+
+def test_smartthings_capabilities_and_commands() -> None:
+    session = _MockSession(
+        [
+            (
+                "/devices/ST-1/status",
+                _MockResponse(
+                    200,
+                    {
+                        "components": {
+                            "main": {
+                                "washerOperatingState": {
+                                    "machineState": {"value": "run"},
+                                    "washerJobState": {"value": "wash"},
+                                    "remainingTime": {"value": 35},
+                                },
+                                "samsungce.alwaysOnSensing": {
+                                    "alwaysOnSensing": {"value": "active"}
+                                },
+                                "switch": {"switch": {"value": "on"}},
+                            }
+                        }
+                    },
+                ),
+            ),
+            (
+                "/devices/ST-2/status",
+                _MockResponse(
+                    200,
+                    {
+                        "components": {
+                            "main": {
+                                "shoeDresserOperatingState": {
+                                    "operatingState": {"value": "running"},
+                                    "remainingTime": {"value": 25},
+                                }
+                            }
+                        }
+                    },
+                ),
+            ),
+            (
+                "/devices",
+                _MockResponse(
+                    200,
+                    {
+                        "items": [
+                            {"deviceId": "ST-1", "label": "Samsung Bespoke", "ocf": {"ocfDeviceType": "oic.d.washer"}},
+                            {"deviceId": "ST-2", "label": "ShoeDresser", "ocf": {"ocfDeviceType": "x.com.samsung.d.shoedresser"}},
+                        ]
+                    },
+                ),
+            ),
+        ]
+    )
+    adapter = SmartThingsAdapter(session, {"token": "st_tok"}, "e8")
+    devices = asyncio.run(adapter.async_fetch_appliances())
+    assert len(devices) == 2
+    assert devices[0].category == ApplianceCategory.LAUNDRY
+    assert devices[0].state == "running"
+    assert devices[0].program_phase == "wash"
+    assert devices[0].extra["always_on_sensing"] == "active"
+    assert devices[1].category == ApplianceCategory.LAUNDRY
+
+    asyncio.run(adapter.async_execute_command("ST-1", CMD_START))
+    assert session.calls[-1]["json"]["commands"][0]["command"] == "setMachineState"
+
+
+def test_lg_thinq_profile_and_types() -> None:
+    session = _MockSession(
+        [
+            (
+                "/service/application/dashboard",
+                _MockResponse(
+                    200,
+                    {
+                        "result": {
+                            "item": [
+                                {
+                                    "deviceId": "LG-1",
+                                    "deviceType": "WASHTOWER",
+                                    "alias": "WashTower",
+                                    "modelName": "WT1210BBF",
+                                    "snapshot": {
+                                        "online": True,
+                                        "washerDryer": {
+                                            "state": "RUNNING",
+                                            "course": "AI Wash",
+                                            "remainTimeHour": 1,
+                                            "remainTimeMinute": 5,
+                                            "remoteStart": "REMOTE_START_ON",
+                                            "childLock": "CHILDLOCK_OFF",
+                                        },
+                                    },
+                                },
+                                {
+                                    "deviceId": "LG-2",
+                                    "deviceType": "STYLER",
+                                    "alias": "LG Styler",
+                                    "snapshot": {"online": True, "styler": {"state": "STANDBY"}},
+                                },
+                            ]
+                        }
+                    },
+                ),
+            )
+        ]
+    )
+    adapter = LgThinqAdapter(session, {"token": "lg_tok"}, "e9")
+    devices = asyncio.run(adapter.async_fetch_appliances())
+    assert len(devices) == 2
+    assert devices[0].category == ApplianceCategory.LAUNDRY
+    assert devices[0].state == "running"
+    assert devices[0].remaining_seconds == 3900
+    assert devices[0].remote_start_ready is True
+    assert devices[1].category == ApplianceCategory.LAUNDRY
+    assert devices[1].state == "idle"
+
+    parsed = adapter.parse_profile(
+        {
+            "Value": {
+                "Temp": {"type": "Range", "min": 20, "max": 95},
+                "Spin": {"type": "Enum", "option": {"1": "800", "2": "1400"}},
+            }
+        }
+    )
+    assert parsed["Temp"] == {"min": 20, "max": 95}
+    assert parsed["Spin"]["2"] == "1400"
+
+    asyncio.run(adapter.async_execute_command("LG-1", CMD_POWER_ON))
+    assert session.calls[-1]["json"]["dataKey"] == "power"

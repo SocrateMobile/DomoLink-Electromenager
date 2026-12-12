@@ -1,0 +1,664 @@
+"""Unit tests for DomoLink Électroménager core, sidebar, options, and WS API."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+import sys
+import types
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+# Ensure the project root is importable
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+
+def _install_ha_mocks() -> dict[str, Any]:
+    """Install lightweight Home Assistant stubs into sys.modules."""
+    if "homeassistant" in sys.modules:
+        return sys.modules
+
+    ha = types.ModuleType("homeassistant")
+    sys.modules["homeassistant"] = ha
+
+    # const
+    const = types.ModuleType("homeassistant.const")
+
+    class Platform(StrEnum):
+        SENSOR = "sensor"
+        BINARY_SENSOR = "binary_sensor"
+        SWITCH = "switch"
+        BUTTON = "button"
+        SELECT = "select"
+        NUMBER = "number"
+        VACUUM = "vacuum"
+        FAN = "fan"
+
+    class EntityCategory(StrEnum):
+        CONFIG = "config"
+        DIAGNOSTIC = "diagnostic"
+
+    const.Platform = Platform
+    const.EntityCategory = EntityCategory
+    const.PERCENTAGE = "%"
+    const.CONCENTRATION_MICROGRAMS_PER_CUBIC_METER = "µg/m³"
+
+    class UnitOfTemperature:
+        CELSIUS = "°C"
+
+    class UnitOfTime:
+        SECONDS = "s"
+        MINUTES = "min"
+
+    class UnitOfPower:
+        WATT = "W"
+
+    class UnitOfEnergy:
+        KILO_WATT_HOUR = "kWh"
+
+    class UnitOfVolume:
+        LITERS = "L"
+
+    const.UnitOfTemperature = UnitOfTemperature
+    const.UnitOfTime = UnitOfTime
+    const.UnitOfPower = UnitOfPower
+    const.UnitOfEnergy = UnitOfEnergy
+    const.UnitOfVolume = UnitOfVolume
+    sys.modules["homeassistant.const"] = const
+
+    # core
+    core = types.ModuleType("homeassistant.core")
+
+    class HomeAssistant:
+        def __init__(self) -> None:
+            self.data: dict[str, Any] = {}
+            self.http = MagicMock()
+            self.http.async_register_static_paths = AsyncMock()
+            self.config_entries = MagicMock()
+            self.config_entries.async_update_entry = MagicMock(
+                side_effect=self._update_entry
+            )
+            self.config_entries.async_forward_entry_setups = AsyncMock()
+            self.config_entries.async_unload_platforms = AsyncMock(return_value=True)
+            self.config_entries.async_reload = AsyncMock()
+
+        @staticmethod
+        def _update_entry(entry: Any, **kwargs: Any) -> None:
+            if "options" in kwargs:
+                entry.options = kwargs["options"]
+            if "data" in kwargs:
+                entry.data = kwargs["data"]
+
+        def async_create_task(self, coro: Any) -> Any:
+            return asyncio.create_task(coro)
+
+    def callback(func: Any) -> Any:
+        return func
+
+    core.HomeAssistant = HomeAssistant
+    core.callback = callback
+    sys.modules["homeassistant.core"] = core
+
+    # exceptions
+    exc = types.ModuleType("homeassistant.exceptions")
+
+    class ConfigEntryAuthFailed(Exception):
+        pass
+
+    exc.ConfigEntryAuthFailed = ConfigEntryAuthFailed
+    sys.modules["homeassistant.exceptions"] = exc
+
+    # data_entry_flow
+    def_mod = types.ModuleType("homeassistant.data_entry_flow")
+    def_mod.FlowResult = dict
+    sys.modules["homeassistant.data_entry_flow"] = def_mod
+
+    # config_entries
+    ce = types.ModuleType("homeassistant.config_entries")
+
+    @dataclass
+    class ConfigEntry:
+        entry_id: str
+        data: dict[str, Any] = field(default_factory=dict)
+        options: dict[str, Any] = field(default_factory=dict)
+        title: str = "Test Entry"
+
+        def async_on_unload(self, cb: Any) -> None:
+            pass
+
+        def add_update_listener(self, cb: Any) -> Any:
+            return cb
+
+        def async_create_background_task(
+            self, hass: Any, coro: Any, name: str
+        ) -> Any:
+            if hasattr(coro, "close"):
+                coro.close()
+            return None
+
+    class ConfigFlow:
+        def __init_subclass__(cls, **kwargs: Any) -> None:
+            pass
+
+        def async_show_form(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "form", **kwargs}
+
+        def async_create_entry(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "create_entry", **kwargs}
+
+        async def async_set_unique_id(self, unique_id: str) -> None:
+            self._unique_id = unique_id
+
+        def _abort_if_unique_id_configured(self) -> None:
+            pass
+
+    class OptionsFlow:
+        def async_show_form(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "form", **kwargs}
+
+        def async_create_entry(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "create_entry", **kwargs}
+
+    ce.ConfigEntry = ConfigEntry
+    ce.ConfigFlow = ConfigFlow
+    ce.OptionsFlow = OptionsFlow
+    sys.modules["homeassistant.config_entries"] = ce
+
+    # helpers
+    helpers = types.ModuleType("homeassistant.helpers")
+    sys.modules["homeassistant.helpers"] = helpers
+
+    aiohttp_client = types.ModuleType("homeassistant.helpers.aiohttp_client")
+    aiohttp_client.async_get_clientsession = MagicMock(return_value=MagicMock())
+    sys.modules["homeassistant.helpers.aiohttp_client"] = aiohttp_client
+
+    dev_reg = types.ModuleType("homeassistant.helpers.device_registry")
+
+    @dataclass
+    class DeviceInfo:
+        identifiers: set[tuple[str, str]] = field(default_factory=set)
+        name: str | None = None
+        manufacturer: str | None = None
+        model: str | None = None
+        via_device: tuple[str, str] | None = None
+        suggested_area: str | None = None
+
+    dev_reg.DeviceInfo = DeviceInfo
+    sys.modules["homeassistant.helpers.device_registry"] = dev_reg
+
+    ent_plat = types.ModuleType("homeassistant.helpers.entity_platform")
+    ent_plat.AddEntitiesCallback = Any
+    sys.modules["homeassistant.helpers.entity_platform"] = ent_plat
+
+    upd_coord = types.ModuleType("homeassistant.helpers.update_coordinator")
+
+    class UpdateFailed(Exception):
+        pass
+
+    class DataUpdateCoordinator:
+        def __init__(
+            self,
+            hass: Any,
+            logger: Any,
+            *,
+            name: str,
+            update_interval: Any = None,
+        ) -> None:
+            self.hass = hass
+            self.logger = logger
+            self.name = name
+            self.update_interval = update_interval
+            self.data: Any = {}
+            self.last_update_success = True
+            self._listeners: list[Any] = []
+
+        @classmethod
+        def __class_getitem__(cls, item: Any) -> type[DataUpdateCoordinator]:
+            return cls
+
+        async def async_config_entry_first_refresh(self) -> None:
+            self.data = await self._async_update_data()
+
+        async def async_request_refresh(self) -> None:
+            self.data = await self._async_update_data()
+
+        def async_set_updated_data(self, data: Any) -> None:
+            self.data = data
+
+        def async_update_listeners(self) -> None:
+            for cb in self._listeners:
+                cb()
+
+        async def async_shutdown(self) -> None:
+            pass
+
+    class CoordinatorEntity:
+        def __init__(self, coordinator: Any) -> None:
+            self.coordinator = coordinator
+
+        @classmethod
+        def __class_getitem__(cls, item: Any) -> type[CoordinatorEntity]:
+            return cls
+
+        @property
+        def available(self) -> bool:
+            return bool(self.coordinator.last_update_success)
+
+    upd_coord.DataUpdateCoordinator = DataUpdateCoordinator
+    upd_coord.CoordinatorEntity = CoordinatorEntity
+    upd_coord.UpdateFailed = UpdateFailed
+    sys.modules["homeassistant.helpers.update_coordinator"] = upd_coord
+
+    # components
+    comp = types.ModuleType("homeassistant.components")
+    sys.modules["homeassistant.components"] = comp
+
+    frontend = types.ModuleType("homeassistant.components.frontend")
+    frontend.async_register_built_in_panel = MagicMock()
+    frontend.async_remove_panel = MagicMock()
+    comp.frontend = frontend
+    sys.modules["homeassistant.components.frontend"] = frontend
+
+    ws_api = types.ModuleType("homeassistant.components.websocket_api")
+    ws_api.ActiveConnection = MagicMock
+    ws_api.async_register_command = MagicMock()
+    ws_api.websocket_command = lambda schema: (lambda fn: fn)
+    ws_api.async_response = lambda fn: fn
+    comp.websocket_api = ws_api
+    sys.modules["homeassistant.components.websocket_api"] = ws_api
+
+    http_mod = types.ModuleType("homeassistant.components.http")
+
+    @dataclass
+    class StaticPathConfig:
+        url_path: str
+        path: str
+        cache_headers: bool = True
+
+    http_mod.StaticPathConfig = StaticPathConfig
+    sys.modules["homeassistant.components.http"] = http_mod
+
+    # Entity base stubs for platforms
+    class _MockEntityBase:
+        _attr_name: str | None = None
+        _attr_icon: str | None = None
+        _attr_entity_category: Any = None
+        _attr_unique_id: str | None = None
+
+        @property
+        def name(self) -> str | None:
+            return self._attr_name
+
+        @property
+        def icon(self) -> str | None:
+            return self._attr_icon
+
+        @property
+        def entity_category(self) -> Any:
+            return self._attr_entity_category
+
+        @property
+        def unique_id(self) -> str | None:
+            return self._attr_unique_id
+
+    for mod_name, cls_names in (
+        ("switch", ("SwitchEntity",)),
+        ("sensor", ("SensorEntity", "SensorEntityDescription", "SensorDeviceClass", "SensorStateClass")),
+        ("binary_sensor", ("BinarySensorEntity", "BinarySensorEntityDescription", "BinarySensorDeviceClass")),
+        ("button", ("ButtonEntity",)),
+        ("select", ("SelectEntity",)),
+        ("number", ("NumberEntity", "NumberDeviceClass", "NumberMode")),
+        ("vacuum", ("StateVacuumEntity", "VacuumActivity", "VacuumEntityFeature")),
+        ("fan", ("FanEntity", "FanEntityFeature")),
+    ):
+        m = types.ModuleType(f"homeassistant.components.{mod_name}")
+        for cname in cls_names:
+            if "DeviceClass" in cname or "StateClass" in cname or "Mode" in cname or "Activity" in cname:
+                setattr(m, cname, MagicMock())
+            elif "Feature" in cname:
+                setattr(m, cname, MagicMock())
+            elif cname.endswith("Entity"):
+                setattr(m, cname, type(cname, (_MockEntityBase,), {}))
+            else:
+                setattr(m, cname, type(cname, (), {}))
+        sys.modules[f"homeassistant.components.{mod_name}"] = m
+
+    return sys.modules
+
+
+_install_ha_mocks()
+
+if (
+    "custom_components.domolink_electromenager" in sys.modules
+    and not hasattr(sys.modules["custom_components.domolink_electromenager"], "async_sync_sidebar_panel")
+):
+    sys.modules.pop("custom_components.domolink_electromenager", None)
+
+from homeassistant.config_entries import ConfigEntry  # noqa: E402
+from homeassistant.const import EntityCategory  # noqa: E402
+from homeassistant.core import HomeAssistant  # noqa: E402
+from homeassistant.components import frontend  # noqa: E402
+
+import custom_components.domolink_electromenager as integration  # noqa: E402
+from custom_components.domolink_electromenager.config_flow import (  # noqa: E402
+    DomoLinkElectroOptionsFlow,
+)
+from custom_components.domolink_electromenager.const import (  # noqa: E402
+    CONF_BRAND,
+    CONF_DEFAULT_GROUPING,
+    CONF_POLL_INTERVAL,
+    CONF_SHOW_SIDEBAR_PANEL,
+    DOMAIN,
+    PANEL_URL_PATH,
+)
+from custom_components.domolink_electromenager.coordinator import (  # noqa: E402
+    DomoLinkElectroCoordinator,
+)
+from custom_components.domolink_electromenager.models import (  # noqa: E402
+    ApplianceAlert,
+    ApplianceCategory,
+    ApplianceDevice,
+    ApplianceRegistry,
+    ConsumableItem,
+)
+from custom_components.domolink_electromenager.switch import (  # noqa: E402
+    DomoLinkElectroSidebarSwitch,
+)
+
+
+def _make_adapter(devices: list[ApplianceDevice]) -> MagicMock:
+    adapter = MagicMock()
+    adapter.async_authenticate = AsyncMock(return_value=None)
+    adapter.async_fetch_appliances = AsyncMock(return_value=devices)
+    adapter.async_execute_command = AsyncMock(return_value=None)
+    adapter.async_start_push_listener = AsyncMock(return_value=None)
+    adapter.async_close = AsyncMock(return_value=None)
+    return adapter
+
+
+def _make_device(
+    uid: str,
+    entry_id: str,
+    brand: str,
+    brand_display: str,
+    category: ApplianceCategory,
+    *,
+    room: str = "Cuisine",
+    state: str = "idle",
+    power_w: float | None = None,
+    consumable_pct: int | None = None,
+    alerts: list[ApplianceAlert] | None = None,
+) -> ApplianceDevice:
+    consumables = (
+        [ConsumableItem(key="filter", label="Filtre", remaining_pct=consumable_pct)]
+        if consumable_pct is not None
+        else []
+    )
+    return ApplianceDevice(
+        uid=uid,
+        entry_id=entry_id,
+        native_id=uid.split("_")[-1],
+        brand=brand,
+        brand_display=brand_display,
+        adapter=brand,
+        model="Model X",
+        name=f"{brand_display} Device",
+        category=category,
+        room=room,
+        state=state,
+        power_w=power_w,
+        consumables=consumables,
+        alerts=alerts or [],
+    )
+
+
+def test_registry_multi_brand_aggregation() -> None:
+    """ApplianceRegistry aggregates devices, KPIs, and facets across multiple brands."""
+    hass = HomeAssistant()
+    entry1 = ConfigEntry(entry_id="e1", data={CONF_BRAND: "miele"})
+    entry2 = ConfigEntry(entry_id="e2", data={CONF_BRAND: "roborock"})
+
+    dev1 = _make_device(
+        "e1_washer",
+        "e1",
+        "miele",
+        "Miele",
+        ApplianceCategory.LAUNDRY,
+        room="Buanderie",
+        state="running",
+        power_w=1200.5,
+        consumable_pct=10,
+    )
+    dev2 = _make_device(
+        "e2_vac",
+        "e2",
+        "roborock",
+        "Roborock",
+        ApplianceCategory.ROBOT_VACUUM,
+        room="Salon",
+        state="docked",
+        power_w=15.0,
+        alerts=[ApplianceAlert(code="E1", severity="warning", message="Bac plein")],
+    )
+
+    coord1 = DomoLinkElectroCoordinator(hass, entry1, adapter=_make_adapter([dev1]))
+    coord2 = DomoLinkElectroCoordinator(hass, entry2, adapter=_make_adapter([dev2]))
+    coord1.data = {dev1.uid: dev1}
+    coord2.data = {dev2.uid: dev2}
+
+    registry = ApplianceRegistry()
+    registry.register_coordinator("e1", coord1)
+    registry.register_coordinator("e2", coord2)
+
+    assert registry.entry_count == 2
+    assert len(registry.all_appliances()) == 2
+    assert registry.any_sidebar_enabled() is True
+
+    payload = registry.build_dashboard_payload()
+    assert payload["kpis"]["total"] == 2
+    assert payload["kpis"]["active"] == 1
+    assert payload["kpis"]["total_power_w"] == 1215.5
+    assert payload["kpis"]["alerts"] == 2  # 1 alert + 1 consumable <= 15%
+    assert payload["kpis"]["brands_count"] == 2
+    assert payload["facets"]["brands"] == ["Miele", "Roborock"]
+    assert payload["facets"]["rooms"] == ["Buanderie", "Salon"]
+
+
+def test_sidebar_switch_toggles_options_and_panel() -> None:
+    """DomoLinkElectroSidebarSwitch updates entry.options and syncs sidebar panel."""
+    async def _run() -> None:
+        frontend.async_register_built_in_panel.reset_mock()
+        frontend.async_remove_panel.reset_mock()
+
+        hass = HomeAssistant()
+        registry = ApplianceRegistry()
+        hass.data[DOMAIN] = {"registry": registry}
+
+        entry = ConfigEntry(
+            entry_id="e_sw",
+            data={CONF_BRAND: "home_connect"},
+            options={CONF_SHOW_SIDEBAR_PANEL: True},
+            title="Home Connect (user@example.com)",
+        )
+        coord = DomoLinkElectroCoordinator(hass, entry, adapter=_make_adapter([]))
+        registry.register_coordinator(entry.entry_id, coord)
+
+        switch = DomoLinkElectroSidebarSwitch(coord)
+        assert switch.name == "Panneau Barre Latérale"
+        assert switch.icon == "mdi:dock-left"
+        assert switch.entity_category == EntityCategory.CONFIG
+        assert (DOMAIN, entry.entry_id) in switch.device_info.identifiers
+        assert switch.is_on is True
+
+        await switch.async_turn_off()
+        assert entry.options[CONF_SHOW_SIDEBAR_PANEL] is False
+        assert switch.is_on is False
+        assert hass.data[DOMAIN]["panel_registered"] is False
+
+        await switch.async_turn_on()
+        assert entry.options[CONF_SHOW_SIDEBAR_PANEL] is True
+        assert switch.is_on is True
+        assert hass.data[DOMAIN]["panel_registered"] is True
+        frontend.async_register_built_in_panel.assert_called_once()
+
+    asyncio.run(_run())
+
+
+def test_options_flow_reads_and_updates() -> None:
+    """DomoLinkElectroOptionsFlow exposes poll_interval, show_sidebar_panel, default_grouping."""
+    async def _run() -> None:
+        entry = ConfigEntry(
+            entry_id="e_opt",
+            data={CONF_BRAND: "dyson"},
+            options={
+                CONF_POLL_INTERVAL: 45,
+                CONF_SHOW_SIDEBAR_PANEL: False,
+                CONF_DEFAULT_GROUPING: "room",
+            },
+        )
+        flow = DomoLinkElectroOptionsFlow(entry)
+
+        form = await flow.async_step_init()
+        assert form["type"] == "form"
+        assert form["step_id"] == "init"
+
+        result = await flow.async_step_init(
+            {
+                CONF_POLL_INTERVAL: 30,
+                CONF_SHOW_SIDEBAR_PANEL: True,
+                CONF_DEFAULT_GROUPING: "brand",
+            }
+        )
+        assert result["type"] == "create_entry"
+        assert result["data"][CONF_POLL_INTERVAL] == 30
+        assert result["data"][CONF_SHOW_SIDEBAR_PANEL] is True
+        assert result["data"][CONF_DEFAULT_GROUPING] == "brand"
+
+    asyncio.run(_run())
+
+
+def test_sync_sidebar_panel_idempotence_and_unload() -> None:
+    """async_sync_sidebar_panel is idempotent and unload respects other entries."""
+    async def _run() -> None:
+        frontend.async_register_built_in_panel.reset_mock()
+        frontend.async_remove_panel.reset_mock()
+
+        hass = HomeAssistant()
+        registry = ApplianceRegistry()
+        hass.data[DOMAIN] = {"registry": registry}
+
+        # Register twice -> only 1 static path and 1 panel registration
+        await integration.async_sync_sidebar_panel(hass, True)
+        await integration.async_sync_sidebar_panel(hass, True)
+        assert hass.http.async_register_static_paths.await_count == 1
+        assert frontend.async_register_built_in_panel.call_count == 1
+
+        # Two entries: e1 disables sidebar, e2 keeps sidebar enabled
+        e1 = ConfigEntry(
+            entry_id="e1",
+            data={CONF_BRAND: "lg_thinq"},
+            options={CONF_SHOW_SIDEBAR_PANEL: False},
+        )
+        e2 = ConfigEntry(
+            entry_id="e2",
+            data={CONF_BRAND: "smartthings"},
+            options={CONF_SHOW_SIDEBAR_PANEL: True},
+        )
+        c1 = DomoLinkElectroCoordinator(hass, e1, adapter=_make_adapter([]))
+        c2 = DomoLinkElectroCoordinator(hass, e2, adapter=_make_adapter([]))
+        registry.register_coordinator("e1", c1)
+        registry.register_coordinator("e2", c2)
+
+        # Unload e1 -> e2 still has sidebar enabled, so panel must NOT be removed
+        assert await integration.async_unload_entry(hass, e1) is True
+        frontend.async_remove_panel.assert_not_called()
+        c1.adapter.async_close.assert_awaited_once()
+
+        # Unload e2 -> registry empty, panel MUST be removed
+        assert await integration.async_unload_entry(hass, e2) is True
+        frontend.async_remove_panel.assert_called_once_with(hass, PANEL_URL_PATH)
+
+        # Removing again is a no-op
+        await integration.async_sync_sidebar_panel(hass, False)
+        assert frontend.async_remove_panel.call_count == 1
+
+    asyncio.run(_run())
+
+
+def test_ws_commands_and_coordinator_execution() -> None:
+    """WebSocket get_dashboard and command handlers dispatch properly."""
+    async def _run() -> None:
+        hass = HomeAssistant()
+        registry = ApplianceRegistry()
+        hass.data[DOMAIN] = {"registry": registry}
+
+        entry = ConfigEntry(
+            entry_id="e_ws",
+            data={CONF_BRAND: "cookidoo"},
+            options={CONF_DEFAULT_GROUPING: "room"},
+        )
+        dev = _make_device(
+            "e_ws_tm6",
+            "e_ws",
+            "cookidoo",
+            "Thermomix",
+            ApplianceCategory.COFFEE,
+            room="Cuisine",
+            state="idle",
+        )
+        adapter = _make_adapter([dev])
+        coord = DomoLinkElectroCoordinator(hass, entry, adapter=adapter)
+        coord.data = {dev.uid: dev}
+        registry.register_coordinator(entry.entry_id, coord)
+
+        conn = MagicMock()
+        await integration.ws_get_dashboard(hass, conn, {"id": 1, "type": f"{DOMAIN}/get_dashboard"})
+        conn.send_result.assert_called_once()
+        sent_id, payload = conn.send_result.call_args[0]
+        assert sent_id == 1
+        assert payload["default_grouping"] == "room"
+        assert payload["kpis"]["total"] == 1
+        assert "cookidoo" in payload["brands"]
+
+        # Valid command -> resolves uid to native_id "tm6" and refreshes
+        conn.reset_mock()
+        await integration.ws_command(
+            hass,
+            conn,
+            {
+                "id": 2,
+                "type": f"{DOMAIN}/command",
+                "entry_id": "e_ws",
+                "appliance_id": "e_ws_tm6",
+                "command": "start",
+                "params": {"mode": "turbo"},
+            },
+        )
+        adapter.async_execute_command.assert_awaited_once_with(
+            "tm6", "start", {"mode": "turbo"}
+        )
+        adapter.async_fetch_appliances.assert_awaited_once()
+        conn.send_result.assert_called_once_with(2, {"ok": True})
+
+        # Unknown entry_id -> sends error
+        conn.reset_mock()
+        await integration.ws_command(
+            hass,
+            conn,
+            {
+                "id": 3,
+                "type": f"{DOMAIN}/command",
+                "entry_id": "missing",
+                "appliance_id": "x",
+                "command": "start",
+            },
+        )
+        conn.send_error.assert_called_once()
+        assert conn.send_error.call_args[0][1] == "not_found"
+
+    asyncio.run(_run())

@@ -1,0 +1,275 @@
+"""ConnectLife (Hisense / Gorenje / ASKO) adapter."""
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import aiohttp
+
+from ..const import (
+    CMD_PAUSE,
+    CMD_POWER_OFF,
+    CMD_POWER_ON,
+    CMD_SET_DELAY_START,
+    CMD_SET_PROGRAM,
+    CMD_SET_TEMPERATURE,
+    CMD_START,
+    CMD_STOP,
+    CONF_PASSWORD,
+    CONF_TOKEN,
+    CONF_USERNAME,
+)
+from ..models import ApplianceCategory, ApplianceDevice, ConsumableItem
+from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
+
+CONNECTLIFE_API_BASE = "https://api.connectlife.io"
+CONNECTLIFE_GIGYA_URL = "https://accounts.eu1.gigya.com/accounts.login"
+
+_CONNECTLIFE_STATUS_MAP: dict[str, str] = {
+    "0": "idle",
+    "1": "idle",
+    "2": "running",
+    "3": "paused",
+    "4": "delayed",
+    "5": "finished",
+    "6": "error",
+    "idle": "idle",
+    "running": "running",
+    "paused": "paused",
+    "delayed": "delayed",
+    "finished": "finished",
+    "error": "error",
+}
+
+
+class WineCooler3ZoneMixin:
+    """Helper mixin for extracting 3-zone wine cooler telemetry into extra['zones']."""
+
+    @staticmethod
+    def extract_wine_cooler_zones(status: dict[str, Any]) -> list[dict[str, Any]]:
+        zones: list[dict[str, Any]] = []
+        for idx in (1, 2, 3):
+            target = status.get(f"Zone{idx}TargetTemp", status.get(f"zone{idx}_target_temp"))
+            current = status.get(f"Zone{idx}CurrentTemp", status.get(f"zone{idx}_current_temp"))
+            humidity = status.get(f"Zone{idx}Humidity", status.get(f"zone{idx}_humidity"))
+            if target is not None or current is not None or humidity is not None:
+                zones.append(
+                    {
+                        "zone": idx,
+                        "name": f"Zone {idx}",
+                        "target_temp": float(target) if target is not None else None,
+                        "current_temp": float(current) if current is not None else None,
+                        "humidity_pct": int(humidity) if humidity is not None else None,
+                    }
+                )
+        return zones
+
+
+class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
+    """Adapter for ConnectLife (Hisense / Gorenje / ASKO) cloud API."""
+
+    brand_key = "connectlife"
+    display_name = "ConnectLife"
+    supports_local = False
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.config.get(CONF_TOKEN, '')}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+    async def _request(
+        self,
+        method: str,
+        path_or_url: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        url = (
+            path_or_url
+            if path_or_url.startswith("http")
+            else f"{CONNECTLIFE_API_BASE}{path_or_url}"
+        )
+        try:
+            async with self.session.request(
+                method,
+                url,
+                json=json_body,
+                data=data,
+                headers=headers if headers is not None else self._headers(),
+            ) as resp:
+                if resp.status in (401, 403):
+                    raise AdapterAuthError(
+                        f"ConnectLife authentication failed (HTTP {resp.status})"
+                    )
+                if resp.status >= 400:
+                    text = await resp.text()
+                    raise AdapterConnectionError(
+                        f"ConnectLife API error {resp.status}: {text[:200]}"
+                    )
+                if resp.status == 204:
+                    return {}
+                payload = await resp.json(content_type=None)
+                return payload if isinstance(payload, dict) else {"appliances": payload}
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+            raise AdapterConnectionError(f"ConnectLife connection error: {err}") from err
+
+    async def async_authenticate(self) -> dict[str, Any] | None:
+        username = self.config.get(CONF_USERNAME)
+        password = self.config.get(CONF_PASSWORD)
+        if username and password and not self.config.get(CONF_TOKEN):
+            gigya_resp = await self._request(
+                "POST",
+                CONNECTLIFE_GIGYA_URL,
+                data={
+                    "loginID": username,
+                    "password": password,
+                    "apiKey": self.config.get("gigya_api_key", ""),
+                },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            if gigya_resp.get("errorCode", 0) != 0:
+                raise AdapterAuthError(
+                    f"ConnectLife Gigya login failed: {gigya_resp.get('errorMessage', 'unknown')}"
+                )
+            token = (
+                gigya_resp.get("sessionInfo", {}).get("sessionToken")
+                or gigya_resp.get("access_token")
+            )
+            if not token:
+                raise AdapterAuthError("ConnectLife Gigya login returned no token")
+            self.config[CONF_TOKEN] = token
+            return {CONF_TOKEN: token}
+        if not self.config.get(CONF_TOKEN):
+            raise AdapterAuthError("Missing ConnectLife credentials or token")
+        return None
+
+    async def async_fetch_appliances(self) -> list[ApplianceDevice]:
+        resp = await self._request("GET", "/api/v1/appliance")
+        raw_list = resp.get("appliances") or resp.get("data") or []
+        return [self.normalize_appliance(raw) for raw in raw_list]
+
+    def normalize_appliance(self, raw: dict[str, Any]) -> ApplianceDevice:
+        puid = str(raw.get("puid") or raw.get("id") or "")
+        app_type = str(raw.get("deviceTypeCode") or raw.get("type") or "")
+        type_or_name = f"{app_type} {raw.get('deviceName', '')}".lower()
+        category = (
+            ApplianceCategory.DISHWASHER
+            if "dish" in type_or_name
+            else self.infer_category(app_type or str(raw.get("deviceName") or ""))
+        )
+
+        status = raw.get("statusList") or raw.get("properties") or {}
+        if isinstance(status, list):
+            status = {
+                item["key"]: item.get("value")
+                for item in status
+                if isinstance(item, dict) and "key" in item
+            }
+
+        online = bool(raw.get("offlineState", 0) == 0 and raw.get("connected", True))
+        raw_state = str(
+            status.get("RunningState")
+            or status.get("OperationState")
+            or status.get("State")
+            or "idle"
+        ).lower()
+        state = _CONNECTLIFE_STATUS_MAP.get(raw_state, self.normalize_state(raw_state))
+        if not online:
+            state = "offline"
+
+        consumables: list[ConsumableItem] = []
+        autodose = status.get("DishwasherAutodoseQuantity")
+        if autodose is not None:
+            consumables.append(
+                self.build_consumable("autodose_detergent", "AutoDose Détergent", int(autodose))
+            )
+
+        zones = self.extract_wine_cooler_zones(status)
+        smart_delay = status.get("DryerSmartDelay")
+        delay_seconds = (
+            int(smart_delay) * 60
+            if isinstance(smart_delay, (int, float))
+            else (
+                int(status["DelayStartTime"]) * 60
+                if status.get("DelayStartTime") is not None
+                else None
+            )
+        )
+
+        extra: dict[str, Any] = {
+            "flat_peak": status.get("FlatPeak"),
+            "grid_relief": status.get("GridRelief"),
+            "dryer_smart_delay": smart_delay,
+            "properties": status,
+        }
+        if zones:
+            extra["zones"] = zones
+            category = ApplianceCategory.REFRIGERATION
+
+        rem_min = status.get("RemainingTime")
+        target_temp = status.get("TargetTemperature") or (zones[0]["target_temp"] if zones else None)
+        current_temp = status.get("CurrentTemperature") or (zones[0]["current_temp"] if zones else None)
+
+        return ApplianceDevice(
+            uid=self.make_uid(puid),
+            entry_id=self.entry_id,
+            native_id=puid,
+            brand=self.brand_key,
+            brand_display=self.display_name,
+            adapter=self.__class__.__name__,
+            model=str(raw.get("deviceFeatureCode") or raw.get("model") or app_type or puid),
+            name=str(raw.get("deviceNickName") or raw.get("deviceName") or puid),
+            category=category,
+            connection_mode="cloud_rest",
+            online=online,
+            state=state,
+            program_name=str(status.get("SelectedProgram")) if status.get("SelectedProgram") else None,
+            remaining_seconds=int(rem_min) * 60 if rem_min is not None else None,
+            delay_start_seconds=delay_seconds,
+            target_temp=float(target_temp) if target_temp is not None else None,
+            current_temp=float(current_temp) if current_temp is not None else None,
+            supports_power=True,
+            is_on=bool(status.get("Power", 1)),
+            supports_start_pause=True,
+            supports_stop=True,
+            supports_delay_start=True,
+            door_open=bool(status["DoorOpen"]) if "DoorOpen" in status else None,
+            consumables=consumables,
+            extra=extra,
+        )
+
+    async def async_execute_command(
+        self,
+        appliance_id: str,
+        command: str,
+        params: dict[str, Any] | None = None,
+    ) -> None:
+        params = params or {}
+        if command == CMD_START:
+            props: dict[str, Any] = {"RunningState": "running"}
+        elif command == CMD_PAUSE:
+            props = {"RunningState": "paused"}
+        elif command == CMD_STOP:
+            props = {"RunningState": "idle"}
+        elif command == CMD_POWER_ON:
+            props = {"Power": 1}
+        elif command == CMD_POWER_OFF:
+            props = {"Power": 0}
+        elif command == CMD_SET_PROGRAM:
+            props = {"SelectedProgram": params.get("program")}
+        elif command == CMD_SET_TEMPERATURE:
+            props = {"TargetTemperature": params.get("temperature")}
+        elif command == CMD_SET_DELAY_START:
+            props = {"DryerSmartDelay": int(params.get("seconds", 0)) // 60}
+        else:
+            raise ValueError(f"Unsupported ConnectLife command: {command}")
+
+        await self._request(
+            "POST",
+            f"/api/v1/appliance/{appliance_id}/properties",
+            json_body={"properties": props},
+        )

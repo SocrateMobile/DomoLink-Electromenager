@@ -1,0 +1,240 @@
+"""DomoLink Électroménager integration setup, sidebar panel, and WebSocket API."""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+import voluptuous as vol
+
+from homeassistant.components import frontend, websocket_api
+from homeassistant.components.http import StaticPathConfig
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant, callback
+
+from .const import (
+    BRANDS,
+    CONF_DEFAULT_GROUPING,
+    DEFAULT_GROUPING,
+    DOMAIN,
+    PANEL_ICON,
+    PANEL_MODULE_URL,
+    PANEL_TITLE,
+    PANEL_URL_PATH,
+)
+from .coordinator import DomoLinkElectroCoordinator
+from .models import ApplianceRegistry
+
+_LOGGER = logging.getLogger(__name__)
+
+PLATFORMS: list[Platform] = [
+    Platform.SENSOR,
+    Platform.BINARY_SENSOR,
+    Platform.SWITCH,
+    Platform.BUTTON,
+    Platform.SELECT,
+    Platform.NUMBER,
+    Platform.VACUUM,
+    Platform.FAN,
+]
+
+
+def _get_domain_data(hass: HomeAssistant) -> dict[str, Any]:
+    """Return or initialize the domain storage dictionary in hass.data."""
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    if "registry" not in domain_data:
+        domain_data["registry"] = ApplianceRegistry()
+    return domain_data
+
+
+async def async_sync_sidebar_panel(hass: HomeAssistant, show: bool) -> None:
+    """Idempotently register or remove the DomoLink Électroménager sidebar panel."""
+    domain_data = _get_domain_data(hass)
+    frontend_panels = hass.data.get("frontend_panels", {})
+
+    if show:
+        if not domain_data.get("static_registered"):
+            frontend_dir = Path(__file__).parent / "frontend"
+            await hass.http.async_register_static_paths(
+                [
+                    StaticPathConfig(
+                        f"/{DOMAIN}_panel",
+                        str(frontend_dir),
+                        cache_headers=False,
+                    )
+                ]
+            )
+            domain_data["static_registered"] = True
+
+        if not domain_data.get("panel_registered") and PANEL_URL_PATH not in frontend_panels:
+            frontend.async_register_built_in_panel(
+                hass,
+                component_name="custom",
+                sidebar_title=PANEL_TITLE,
+                sidebar_icon=PANEL_ICON,
+                frontend_url_path=PANEL_URL_PATH,
+                config={
+                    "_panel_custom": {
+                        "name": "domolink-electromenager-panel",
+                        "module_url": PANEL_MODULE_URL,
+                        "embed_iframe": False,
+                        "trust_external": False,
+                    }
+                },
+                require_admin=False,
+            )
+        domain_data["panel_registered"] = True
+        return
+
+    if domain_data.get("panel_registered") or PANEL_URL_PATH in frontend_panels:
+        try:
+            frontend.async_remove_panel(hass, PANEL_URL_PATH)
+        except KeyError:
+            pass
+    domain_data["panel_registered"] = False
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/get_dashboard",
+    }
+)
+@websocket_api.async_response
+async def ws_get_dashboard(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return aggregated multi-brand dashboard payload."""
+    domain_data = _get_domain_data(hass)
+    registry: ApplianceRegistry = domain_data["registry"]
+    payload = registry.build_dashboard_payload()
+
+    default_grouping = DEFAULT_GROUPING
+    for coord in registry._coordinators.values():
+        entry = getattr(coord, "entry", None)
+        if entry is not None and CONF_DEFAULT_GROUPING in entry.options:
+            default_grouping = entry.options[CONF_DEFAULT_GROUPING]
+            break
+
+    payload["default_grouping"] = default_grouping
+    payload["brands"] = {
+        key: {
+            "name": meta["name"],
+            "short": meta["short"],
+            "color": meta["color"],
+        }
+        for key, meta in BRANDS.items()
+    }
+    connection.send_result(msg["id"], payload)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/command",
+        vol.Required("entry_id"): str,
+        vol.Required("appliance_id"): str,
+        vol.Required("command"): str,
+        vol.Optional("params"): dict,
+    }
+)
+@websocket_api.async_response
+async def ws_command(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Execute a normalized command on an appliance through its coordinator."""
+    domain_data = _get_domain_data(hass)
+    registry: ApplianceRegistry = domain_data["registry"]
+    coord = registry.get_coordinator(msg["entry_id"])
+    if coord is None:
+        connection.send_error(
+            msg["id"],
+            "not_found",
+            f"No coordinator found for entry_id={msg['entry_id']}",
+        )
+        return
+
+    try:
+        await coord.async_execute_command(
+            msg["appliance_id"],
+            msg["command"],
+            msg.get("params"),
+        )
+    except Exception as err:
+        _LOGGER.error("WS command %s failed: %s", msg["command"], err)
+        connection.send_error(msg["id"], "command_failed", str(err))
+        return
+
+    connection.send_result(msg["id"], {"ok": True})
+
+
+@callback
+def _async_register_ws_commands(hass: HomeAssistant) -> None:
+    """Register WebSocket commands once per Home Assistant instance."""
+    domain_data = _get_domain_data(hass)
+    if domain_data.get("ws_registered"):
+        return
+    websocket_api.async_register_command(hass, ws_get_dashboard)
+    websocket_api.async_register_command(hass, ws_command)
+    domain_data["ws_registered"] = True
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Reload entry when options change."""
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up DomoLink Électroménager from a config entry."""
+    domain_data = _get_domain_data(hass)
+    registry: ApplianceRegistry = domain_data["registry"]
+
+    coordinator = DomoLinkElectroCoordinator(hass, entry)
+    updated_tokens = await coordinator.adapter.async_authenticate()
+    if updated_tokens:
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, **updated_tokens}
+        )
+
+    await coordinator.async_config_entry_first_refresh()
+
+    registry.register_coordinator(entry.entry_id, coordinator)
+    _async_register_ws_commands(hass)
+    await async_sync_sidebar_panel(hass, registry.any_sidebar_enabled())
+
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    if hasattr(entry, "async_create_background_task"):
+        entry.async_create_background_task(
+            hass,
+            coordinator.async_start_push_listener(),
+            f"{DOMAIN}_push_{entry.entry_id}",
+        )
+    else:  # pragma: no cover - fallback for older HA / mocks
+        hass.async_create_task(coordinator.async_start_push_listener())
+
+    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Unload a DomoLink Électroménager config entry."""
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if not unload_ok:
+        return False
+
+    domain_data = _get_domain_data(hass)
+    registry: ApplianceRegistry = domain_data["registry"]
+    coordinator = registry.get_coordinator(entry.entry_id)
+    registry.unregister_coordinator(entry.entry_id)
+
+    if coordinator is not None:
+        await coordinator.async_shutdown()
+
+    if registry.entry_count == 0 or not registry.any_sidebar_enabled():
+        await async_sync_sidebar_panel(hass, False)
+
+    return True

@@ -1,0 +1,50 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "DomoLink Appliances",
+        "description": "Select the brand or ecosystem for your home appliances.",
+        "data": {
+          "brand": "Brand / Ecosystem"
+        }
+      },
+      "auth": {
+        "title": "Connect to {brand}",
+        "description": "Enter the required credentials or tokens for {brand}.",
+        "data": {
+          "username": "Username / Email",
+          "password": "Password",
+          "token": "Access Token / PAT",
+          "refresh_token": "Refresh Token",
+          "api_key": "API Key",
+          "host": "Local IP / Hostname",
+          "local_key": "Local Key / BLID",
+          "region": "Region (eu, us, ap...)",
+          "otp_code": "2FA / OTP Code (optional)",
+          "use_local": "Prefer local connection"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Authentication failed. Please check your credentials or tokens.",
+      "cannot_connect": "Unable to reach the service or appliance.",
+      "unknown": "Unexpected error while connecting."
+    },
+    "abort": {
+      "already_configured": "This account or appliance is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "DomoLink Appliances Options",
+        "description": "Configure polling interval, sidebar panel visibility, and default grouping.",
+        "data": {
+          "poll_interval": "Polling interval (seconds)",
+          "show_sidebar_panel": "Show sidebar panel",
+          "default_grouping": "Default dashboard grouping"
+        }
+      }
+    }
+  }
+}
