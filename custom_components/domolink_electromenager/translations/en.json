@@ -3,14 +3,22 @@
     "step": {
       "user": {
         "title": "DomoLink Appliances",
-        "description": "Select the brand or ecosystem for your home appliances.",
+        "description": "Scan your local network to auto-discover connected appliances, or select a brand manually.",
         "data": {
-          "brand": "Brand / Ecosystem"
+          "brand": "Mode / Brand"
+        }
+      },
+      "scan": {
+        "title": "Network Auto-Discovery",
+        "description": "{count} appliance(s) detected on your local network. Select one or choose a brand manually.",
+        "data": {
+          "discovered_device": "Discovered appliance",
+          "brand": "Add a brand manually"
         }
       },
       "auth": {
         "title": "Connect to {brand}",
-        "description": "Enter the required credentials or tokens for {brand}.",
+        "description": "{auth_hint}\n\nRegistration / developer portal: {register_url}",
         "data": {
           "client_id": "Client ID (3rd Party / OAuth2)",
           "client_secret": "Client Secret (3rd Party / OAuth2)",
@@ -30,10 +38,12 @@
     "error": {
       "invalid_auth": "Authentication failed. Please check your credentials or tokens.",
       "cannot_connect": "Unable to reach the service or appliance.",
+      "no_devices_found": "No compatible local appliance detected. Select a brand manually below.",
       "unknown": "Unexpected error while connecting."
     },
     "abort": {
-      "already_configured": "This account or appliance is already configured."
+      "already_configured": "This account or appliance is already configured.",
+      "not_supported": "Unsupported device."
     }
   },
   "options": {

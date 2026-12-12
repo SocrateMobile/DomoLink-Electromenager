@@ -3,14 +3,22 @@
     "step": {
       "user": {
         "title": "DomoLink Électroménager",
-        "description": "Sélectionnez la marque ou l'écosystème de vos appareils électroménagers.",
+        "description": "Scannez le réseau local pour détecter automatiquement vos appareils, ou sélectionnez une marque manuellement.",
         "data": {
-          "brand": "Marque / Écosystème"
+          "brand": "Mode / Marque"
+        }
+      },
+      "scan": {
+        "title": "Autodécouverte réseau",
+        "description": "{count} appareil(s) détecté(s) sur votre réseau local. Sélectionnez un appareil ou choisissez une marque manuellement.",
+        "data": {
+          "discovered_device": "Appareil détecté",
+          "brand": "Ajouter manuellement une marque"
         }
       },
       "auth": {
         "title": "Connexion à {brand}",
-        "description": "Renseignez les identifiants ou jetons requis pour {brand}.",
+        "description": "{auth_hint}\n\nLien d'enregistrement / portail : {register_url}",
         "data": {
           "client_id": "Client ID (3rd Party / OAuth2)",
           "client_secret": "Client Secret (3rd Party / OAuth2)",
@@ -30,10 +38,12 @@
     "error": {
       "invalid_auth": "Authentification refusée. Vérifiez vos identifiants ou jetons.",
       "cannot_connect": "Impossible de joindre le service ou l'appareil.",
+      "no_devices_found": "Aucun appareil compatible détecté en local. Sélectionnez la marque manuellement ci-dessous.",
       "unknown": "Erreur inattendue lors de la connexion."
     },
     "abort": {
-      "already_configured": "Ce compte ou cet appareil est déjà configuré."
+      "already_configured": "Ce compte ou cet appareil est déjà configuré.",
+      "not_supported": "Appareil non pris en charge."
     }
   },
   "options": {

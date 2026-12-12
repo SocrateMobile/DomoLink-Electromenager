@@ -51,8 +51,10 @@ def _build_auth_schema(brand: str, defaults: dict[str, Any] | None = None) -> vo
     fields: dict[Any, Any] = {}
 
     if auth_type == "oauth_token":
-        fields[vol.Required(CONF_TOKEN, default=d.get(CONF_TOKEN, ""))] = str
+        fields[vol.Optional(CONF_TOKEN, default=d.get(CONF_TOKEN, ""))] = str
         fields[vol.Optional(CONF_REFRESH_TOKEN, default=d.get(CONF_REFRESH_TOKEN, ""))] = str
+        fields[vol.Optional(CONF_CLIENT_ID, default=d.get(CONF_CLIENT_ID, ""))] = str
+        fields[vol.Optional(CONF_CLIENT_SECRET, default=d.get(CONF_CLIENT_SECRET, ""))] = str
         fields[vol.Optional(CONF_REGION, default=d.get(CONF_REGION, DEFAULT_REGION))] = str
         if supports_local:
             fields[vol.Optional(CONF_USE_LOCAL, default=d.get(CONF_USE_LOCAL, False))] = bool
@@ -112,24 +114,105 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
 
     def __init__(self) -> None:
         self._brand: str | None = None
+        self._prefill: dict[str, Any] = {}
+        self._discovered: list[Any] = []
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Step 1: select an appliance brand from all 19 supported brands."""
+        """Step 1: auto-discover local appliances or select a brand manually."""
         if user_input is not None:
-            self._brand = user_input[CONF_BRAND]
+            choice = user_input[CONF_BRAND]
+            if choice == "__scan__":
+                return await self.async_step_scan()
+            self._brand = choice
             return await self.async_step_auth()
 
-        brand_options = {key: str(meta["name"]) for key, meta in BRANDS.items()}
+        brand_options: dict[str, str] = {
+            "__scan__": "🔍 Scanner le réseau local (autodécouverte)",
+            **{key: str(meta["name"]) for key, meta in BRANDS.items()},
+        }
         return self.async_show_form(
             step_id="user",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_BRAND): vol.In(brand_options),
+                    vol.Required(CONF_BRAND, default="__scan__"): vol.In(brand_options),
                 }
             ),
         )
+
+    async def async_step_scan(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Step 1b: scan LAN/mDNS/UDP for already-connected appliances."""
+        from .discovery import async_discover_local_appliances  # noqa: PLC0415
+
+        if user_input is not None:
+            selected = user_input.get("discovered_device", "__manual__")
+            if selected == "__manual__":
+                manual_brand = user_input.get(CONF_BRAND)
+                if manual_brand and manual_brand in BRANDS:
+                    self._brand = manual_brand
+                    return await self.async_step_auth()
+                return await self.async_step_user()
+            idx = int(selected)
+            item = self._discovered[idx]
+            self._brand = item.brand
+            self._prefill = {
+                CONF_HOST: item.host,
+                CONF_USE_LOCAL: True,
+            }
+            return await self.async_step_auth()
+
+        self._discovered = await async_discover_local_appliances(self.hass)
+        if self._discovered:
+            options = {str(i): dev.label for i, dev in enumerate(self._discovered)}
+            options["__manual__"] = "➕ Ajouter manuellement une autre marque"
+            return self.async_show_form(
+                step_id="scan",
+                data_schema=vol.Schema(
+                    {
+                        vol.Required("discovered_device", default="0"): vol.In(options),
+                    }
+                ),
+                description_placeholders={"count": str(len(self._discovered))},
+            )
+
+        manual_options = {key: str(meta["name"]) for key, meta in BRANDS.items()}
+        return self.async_show_form(
+            step_id="scan",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_BRAND): vol.In(manual_options),
+                }
+            ),
+            errors={"base": "no_devices_found"},
+            description_placeholders={"count": "0"},
+        )
+
+    async def async_step_zeroconf(
+        self, discovery_info: Any
+    ) -> FlowResult:
+        """Handle automatic Zeroconf/mDNS discovery from Home Assistant."""
+        from .discovery import infer_brand_from_zeroconf  # noqa: PLC0415
+
+        host = str(getattr(discovery_info, "host", "") or "")
+        stype = str(getattr(discovery_info, "type", "") or "")
+        name = str(getattr(discovery_info, "name", "") or "")
+        props = getattr(discovery_info, "properties", None)
+        brand = infer_brand_from_zeroconf(stype, name, props)
+        if not brand or brand not in BRANDS or not host:
+            return self.async_abort(reason="not_supported")
+
+        await self.async_set_unique_id(f"{brand}_{host.lower()}")
+        self._abort_if_unique_id_configured()
+
+        self._brand = brand
+        self._prefill = {CONF_HOST: host, CONF_USE_LOCAL: True}
+        self.context["title_placeholders"] = {
+            "name": f"{BRANDS[brand]['short']} ({host})"
+        }
+        return await self.async_step_auth()
 
     async def async_step_auth(
         self, user_input: dict[str, Any] | None = None
@@ -173,11 +256,16 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
                 title = f"{brand_meta['short']} ({account_or_host})"
                 return self.async_create_entry(title=title, data=config)
 
+        defaults = {**self._prefill, **(user_input or {})}
         return self.async_show_form(
             step_id="auth",
-            data_schema=_build_auth_schema(self._brand, user_input),
+            data_schema=_build_auth_schema(self._brand, defaults),
             errors=errors,
-            description_placeholders={"brand": str(brand_meta["name"])},
+            description_placeholders={
+                "brand": str(brand_meta["name"]),
+                "auth_hint": str(brand_meta.get("auth_hint", "")),
+                "register_url": str(brand_meta.get("auth_url", "")),
+            },
         )
 
     @staticmethod

@@ -662,3 +662,23 @@ def test_ws_commands_and_coordinator_execution() -> None:
         assert conn.send_error.call_args[0][1] == "not_found"
 
     asyncio.run(_run())
+
+
+def test_all_brands_have_auth_links_and_discovery() -> None:
+    """Every brand exposes auth_url + auth_hint and Zeroconf inference works."""
+    from custom_components.domolink_electromenager.const import BRANDS
+    from custom_components.domolink_electromenager.discovery import (
+        infer_brand_from_zeroconf,
+    )
+
+    assert len(BRANDS) == 19
+    for key, meta in BRANDS.items():
+        assert str(meta.get("auth_url", "")).startswith("https://"), f"Missing auth_url for {key}"
+        assert str(meta.get("auth_hint", "")).strip(), f"Missing auth_hint for {key}"
+
+    assert infer_brand_from_zeroconf("_homeconnect._tcp.local.") == "home_connect"
+    assert infer_brand_from_zeroconf("_mieleathome._tcp.local.") == "miele"
+    assert infer_brand_from_zeroconf("_dyson_mqtt._tcp.local.") == "dyson"
+    assert infer_brand_from_zeroconf("_liebherr._tcp.local.") == "liebherr"
+    assert infer_brand_from_zeroconf("_fb._tcp.local.") == "electrolux"
+    assert infer_brand_from_zeroconf("_http._tcp.local.", "Roomba-3123") == "irobot"

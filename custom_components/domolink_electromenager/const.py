@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "domolink_electromenager"
 NAME = "DomoLink Électroménager"
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 
 PANEL_URL_PATH = "domolink-electromenager"
 PANEL_TITLE = "Électroménager"
@@ -45,6 +45,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "oauth_token",
         "supports_local": True,
         "group": "white_goods",
+        "auth_url": "https://developer.home-connect.com",
+        "auth_hint": "Créez une application sur developer.home-connect.com pour obtenir un Token OAuth2 (ou Client ID/Secret).",
     },
     "miele": {
         "name": "Miele",
@@ -53,6 +55,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "oauth_credentials",
         "supports_local": True,
         "group": "white_goods",
+        "auth_url": "https://www.miele.com/f/com/en/register_api.aspx",
+        "auth_hint": "Activez un client 3rd Party sur le portail Miele pour obtenir Client ID + Client Secret, puis saisissez votre email et mot de passe Miele@home.",
     },
     "hon": {
         "name": "hOn (Haier / Candy / Hoover)",
@@ -61,6 +65,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "credentials",
         "supports_local": False,
         "group": "white_goods",
+        "auth_url": "https://www.hon-smarthome.com",
+        "auth_hint": "Utilisez vos identifiants (email + mot de passe) de l'application mobile hOn.",
     },
     "whirlpool": {
         "name": "Whirlpool (KitchenAid / Hotpoint / Maytag)",
@@ -69,6 +75,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "credentials",
         "supports_local": False,
         "group": "white_goods",
+        "auth_url": "https://www.whirlpool.fr",
+        "auth_hint": "Utilisez vos identifiants (email + mot de passe) de l'application mobile Whirlpool / 6th Sense.",
     },
     "homewhiz": {
         "name": "HomeWhiz (Beko / Grundig)",
@@ -77,6 +85,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "credentials",
         "supports_local": True,
         "group": "white_goods",
+        "auth_url": "https://www.homewhiz.com",
+        "auth_hint": "Utilisez vos identifiants (email + mot de passe) de l'application mobile HomeWhiz.",
     },
     "electrolux": {
         "name": "Electrolux / AEG / Zanussi",
@@ -85,6 +95,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "credentials",
         "supports_local": True,
         "group": "white_goods",
+        "auth_url": "https://www.electrolux.fr",
+        "auth_hint": "Utilisez vos identifiants de l'application Electrolux Life / OneApp (+ code OTP si 2FA activé).",
     },
     "connectlife": {
         "name": "ConnectLife (Hisense / Gorenje / ASKO)",
@@ -93,6 +105,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "credentials",
         "supports_local": False,
         "group": "white_goods",
+        "auth_url": "https://www.connectlife.io",
+        "auth_hint": "Utilisez vos identifiants (email + mot de passe) de l'application mobile ConnectLife.",
     },
     "smartthings": {
         "name": "Samsung SmartThings",
@@ -101,6 +115,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "oauth_token",
         "supports_local": True,
         "group": "white_goods",
+        "auth_url": "https://account.smartthings.com/tokens",
+        "auth_hint": "Générez un Personal Access Token (PAT) sur account.smartthings.com/tokens avec les droits appareils.",
     },
     "lg_thinq": {
         "name": "LG ThinQ",
@@ -109,6 +125,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "oauth_token",
         "supports_local": True,
         "group": "white_goods",
+        "auth_url": "https://thinq.developer.lge.com",
+        "auth_hint": "Générez un Personal Access Token (PAT) sur thinq.developer.lge.com (ou saisissez un token OAuth2 EMP).",
     },
     "liebherr": {
         "name": "Liebherr SmartDevice",
@@ -117,6 +135,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "local_or_token",
         "supports_local": True,
         "group": "cooling_kitchen",
+        "auth_url": "https://developer.liebherr.com/apis/smartdevice-homeapi/",
+        "auth_hint": "Mode local recommandé : activez HomeAPI dans l'app Liebherr SmartDevice (Paramètres → HomeAPI) et saisissez l'IP locale + la clé API.",
     },
     "cookidoo": {
         "name": "Thermomix Cookidoo",
@@ -125,6 +145,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "credentials",
         "supports_local": False,
         "group": "cooling_kitchen",
+        "auth_url": "https://cookidoo.fr",
+        "auth_hint": "Utilisez vos identifiants (email + mot de passe) de votre compte Cookidoo.",
     },
     "homeid": {
         "name": "Philips HomeID (Versuni)",
@@ -133,6 +155,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "local_or_credentials",
         "supports_local": True,
         "group": "cooling_kitchen",
+        "auth_url": "https://www.home.id",
+        "auth_hint": "Saisissez l'IP locale (Condor LAN) ou vos identifiants de l'application Philips HomeID.",
     },
     "dyson": {
         "name": "MyDyson",
@@ -141,6 +165,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "local_or_credentials",
         "supports_local": True,
         "group": "cooling_kitchen",
+        "auth_url": "https://www.dyson.fr/my-dyson",
+        "auth_hint": "Saisissez l'IP locale + clé locale MQTT (recommandé) ou vos identifiants MyDyson (+ code OTP si demandé).",
     },
     "dreame": {
         "name": "Dreamehome",
@@ -149,6 +175,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "credentials",
         "supports_local": True,
         "group": "robot_vacuum",
+        "auth_url": "https://www.dreametech.com",
+        "auth_hint": "Utilisez vos identifiants de l'application Dreamehome (région eu par défaut).",
     },
     "roborock": {
         "name": "Roborock",
@@ -157,6 +185,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "credentials",
         "supports_local": True,
         "group": "robot_vacuum",
+        "auth_url": "https://www.roborock.com",
+        "auth_hint": "Utilisez vos identifiants de l'application Roborock (+ IP locale optionnelle pour le pilotage LAN).",
     },
     "irobot": {
         "name": "iRobot Home (Roomba / Braava)",
@@ -165,6 +195,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "local_or_credentials",
         "supports_local": True,
         "group": "robot_vacuum",
+        "auth_url": "https://www.irobot.fr",
+        "auth_hint": "Mode local : IP du Roomba + BLID/mot de passe local (port 8883), ou compte iRobot Cloud.",
     },
     "ecovacs": {
         "name": "ECOVACS HOME (Deebot / Winbot)",
@@ -173,6 +205,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "credentials",
         "supports_local": False,
         "group": "robot_vacuum",
+        "auth_url": "https://www.ecovacs.com",
+        "auth_hint": "Utilisez vos identifiants (email + mot de passe) de l'application ECOVACS HOME.",
     },
     "eufy_clean": {
         "name": "eufy Clean",
@@ -181,6 +215,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "credentials",
         "supports_local": True,
         "group": "robot_vacuum",
+        "auth_url": "https://www.eufy.com",
+        "auth_hint": "Utilisez vos identifiants de l'application eufy Clean / eufyHome.",
     },
     "narwal": {
         "name": "Narwal",
@@ -189,6 +225,8 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth": "credentials",
         "supports_local": False,
         "group": "robot_vacuum",
+        "auth_url": "https://www.narwal.com",
+        "auth_hint": "Utilisez vos identifiants (email + mot de passe) de l'application Narwal.",
     },
 }
 
