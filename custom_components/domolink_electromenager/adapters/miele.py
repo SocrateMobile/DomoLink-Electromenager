@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 
@@ -28,8 +29,10 @@ from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 
 MIELE_API_BASE = "https://rest-eu.domestic.miele-iot.com/v1"
 MIELE_THIRD_PARTY_API_BASE = "https://api.mcs3.miele.com/v1"
+MIELE_OAUTH_AUTH_URL = "https://api.mcs3.miele.com/oauth/auth"
 MIELE_OAUTH_URL = "https://api.mcs3.miele.com/oauth/token"
 MIELE_THIRD_PARTY_TOKEN_URL = "https://api.mcs3.miele.com/thirdparty/token"
+MIELE_REDIRECT_URI = "https://www.miele.com"
 MIELE_GIGYA_URL = "https://accounts.eu1.gigya.com/accounts.login"
 
 _STATUS_MAP: dict[int, str] = {
@@ -180,18 +183,46 @@ class MieleAdapter(BaseApplianceAdapter):
         if client_id and client_secret and username and password and not self.config.get(CONF_TOKEN):
             region = str(self.config.get(CONF_REGION) or "fr-FR")
             vg = "fr-FR" if region.lower() == "eu" else region
+            try:
+                async with self.session.request(
+                    "POST",
+                    MIELE_OAUTH_AUTH_URL,
+                    data={
+                        "email": username,
+                        "password": password,
+                        "response_type": "code",
+                        "redirect_uri": MIELE_REDIRECT_URI,
+                        "client_id": client_id,
+                        "vgInformationSelector": vg,
+                    },
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    allow_redirects=False,
+                ) as auth_resp:
+                    if auth_resp.status in (401, 403):
+                        raise AdapterAuthError("Miele 3rd Party credentials rejected")
+                    location = auth_resp.headers.get("Location", "")
+                    code = parse_qs(urlparse(location).query).get("code", [None])[0]
+                    if not code:
+                        raise AdapterAuthError(
+                            f"Miele OAuth2 auth did not return an authorization code (HTTP {auth_resp.status})"
+                        )
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+                raise AdapterConnectionError(f"Miele OAuth2 auth error: {err}") from err
+
             payload = await self._request(
                 "POST",
                 MIELE_THIRD_PARTY_TOKEN_URL,
                 data={
-                    "grant_type": "password",
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": MIELE_REDIRECT_URI,
                     "client_id": client_id,
                     "client_secret": client_secret,
-                    "username": username,
-                    "password": password,
-                    "vg": vg,
                 },
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Authorization": aiohttp.BasicAuth(client_id, client_secret).encode(),
+                },
             )
             access_token = payload.get("access_token")
             if not access_token:

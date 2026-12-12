@@ -72,10 +72,17 @@ from custom_components.domolink_electromenager.models import ApplianceCategory  
 
 
 class _MockResponse:
-    def __init__(self, status: int = 200, payload: Any = None, text_body: str = "") -> None:
+    def __init__(
+        self,
+        status: int = 200,
+        payload: Any = None,
+        text_body: str = "",
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.status = status
         self._payload = payload if payload is not None else {}
         self._text = text_body
+        self.headers = headers or {}
 
     async def __aenter__(self) -> _MockResponse:
         return self
@@ -303,12 +310,19 @@ def test_miele_third_party_client_id_and_secret_auth() -> None:
     session = _MockSession(
         [
             (
+                "https://api.mcs3.miele.com/oauth/auth",
+                _MockResponse(
+                    302,
+                    headers={"Location": "https://www.miele.com/?code=auth_code_999"},
+                ),
+            ),
+            (
                 "https://api.mcs3.miele.com/thirdparty/token",
                 _MockResponse(
                     200,
                     {"access_token": "tp_access_123", "refresh_token": "tp_ref_456"},
                 ),
-            )
+            ),
         ]
     )
     adapter = MieleAdapter(
@@ -325,9 +339,10 @@ def test_miele_third_party_client_id_and_secret_auth() -> None:
     res = asyncio.run(adapter.async_authenticate())
     assert res == {"token": "tp_access_123", "refresh_token": "tp_ref_456"}
     assert adapter._base_url() == "https://api.mcs3.miele.com/v1"
-    assert session.calls[0]["data"]["grant_type"] == "password"
-    assert session.calls[0]["data"]["username"] == "user@example.com"
-    assert session.calls[0]["data"]["vg"] == "fr-FR"
+    assert session.calls[0]["data"]["email"] == "user@example.com"
+    assert session.calls[0]["data"]["vgInformationSelector"] == "fr-FR"
+    assert session.calls[1]["data"]["grant_type"] == "authorization_code"
+    assert session.calls[1]["data"]["code"] == "auth_code_999"
 
 
 def test_hon_mapping_and_mqtt_command_builder() -> None:
