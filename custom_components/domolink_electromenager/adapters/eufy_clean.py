@@ -14,6 +14,7 @@ from ..const import (
     CMD_DOCK_WASH_MOP,
     CMD_PAUSE,
     CMD_RESET_CONSUMABLE,
+    CMD_SET_CHILD_LOCK,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_START,
@@ -31,18 +32,46 @@ from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 
 EUFY_AIOT_URL = "https://aiot-api-eu.eufylife.com/v1"
 
-# Standard Tuya DPS mapping for eufy Clean robots
+# Standard Tuya DPS mapping for eufy Clean robots (X10 Pro Omni / S1 Pro / Mach)
 TUYA_DPS_MAP = {
     "1": "power",
     "2": "play_pause",
+    "3": "direction",
     "5": "work_mode",
     "15": "work_status",
     "101": "suction",
+    "102": "go_home",
+    "103": "find_robot",
     "104": "battery",
     "106": "error_code",
+    "109": "boost_iq",
+    "111": "water_level",
+    "114": "do_not_disturb",
+    "115": "cleaning_time",
+    "116": "cleaning_area",
+    "120": "child_lock",
     "150": "DeepCleanAlongWall",
     "151": "G40AutoDustCollection",
     "152": "MoppingMapEdit",
+    "153": "mop_pressure",
+    "154": "wash_frequency",
+    "155": "dry_mode",
+    "156": "ozone_sterilization",
+    "157": "clean_water_pct",
+    "158": "dirty_water_pct",
+    "160": "ai_see_obstacle",
+}
+
+_EUFY_OPT_TO_DPS = {
+    "suction": "101",
+    "boost_iq": "109",
+    "water_level": "111",
+    "do_not_disturb": "114",
+    "DeepCleanAlongWall": "150",
+    "mop_pressure": "153",
+    "wash_frequency": "154",
+    "dry_mode": "155",
+    "ozone_sterilization": "156",
 }
 
 
@@ -202,6 +231,15 @@ class EufyCleanAdapter(BaseApplianceAdapter):
                 True,
             ),
         ]
+        for opt_k, c_label in (
+            ("sensors", "Capteurs"),
+            ("brush_guard", "Protection brosse"),
+            ("dust_bag", "Sac à poussière"),
+            ("cleaning_solution", "Solution nettoyante"),
+            ("dirty_water_filter", "Filtre eau sale"),
+        ):
+            if opt_k in acc:
+                consumables.append(self.build_consumable(opt_k, c_label, int(acc[opt_k]), True))
 
         alerts: list[ApplianceAlert] = []
         err = mapped_dps.get("error_code")
@@ -211,8 +249,19 @@ class EufyCleanAdapter(BaseApplianceAdapter):
                     f"eufy_err_{err}", "warning", f"Erreur eufy Clean (code {err})"
                 )
             )
+        clean_water = mapped_dps.get("clean_water_pct")
+        if clean_water is not None and int(clean_water) <= 10:
+            alerts.append(self.build_alert("clean_water_empty", "warning", "Réservoir d'eau propre bas"))
+        dirty_water = mapped_dps.get("dirty_water_pct")
+        if dirty_water is not None and int(dirty_water) >= 90:
+            alerts.append(self.build_alert("dirty_water_full", "warning", "Réservoir d'eau sale plein"))
 
         rooms = mapped_dps.get("MoppingMapEdit") or raw.get("rooms") or []
+        bat = mapped_dps.get("battery")
+        suction = str(mapped_dps.get("suction") or "Standard")
+        clean_time = mapped_dps.get("cleaning_time")
+        clean_area = mapped_dps.get("cleaning_area")
+        child_lock_raw = mapped_dps.get("child_lock")
 
         return ApplianceDevice(
             uid=self.make_uid(native_id),
@@ -228,22 +277,40 @@ class EufyCleanAdapter(BaseApplianceAdapter):
             connection_mode="local" if self._is_local else "cloud_rest",
             online=bool(raw.get("online", True)),
             state=state,
-            program_name=str(mapped_dps.get("suction") or "Standard"),
+            program_name=suction,
+            elapsed_seconds=int(clean_time) * 60 if clean_time is not None else None,
             supports_start_pause=True,
             supports_stop=True,
+            child_lock=bool(child_lock_raw) if child_lock_raw is not None else None,
             supported_programs=["Auto", "Room", "Zone", "Spot"],
             supported_options={
                 "suction": ["Quiet", "Standard", "Turbo", "Max"],
+                "water_level": ["Low", "Medium", "High"],
+                "mop_pressure": ["Standard", "Deep"],
+                "dry_mode": ["Standard", "Quick"],
+                "boost_iq": ["on", "off"],
                 "DeepCleanAlongWall": ["on", "off"],
+                "ozone_sterilization": ["on", "off"],
             },
             consumables=consumables,
             alerts=alerts,
             extra={
-                "battery_pct": mapped_dps.get("battery"),
+                "battery": bat,
+                "battery_pct": bat,
+                "cleaned_area_m2": clean_area,
+                "suction": suction,
+                "water_level": mapped_dps.get("water_level"),
+                "boost_iq": mapped_dps.get("boost_iq"),
+                "ozone_sterilization": mapped_dps.get("ozone_sterilization"),
                 "rooms": rooms,
                 "DeepCleanAlongWall": bool(mapped_dps.get("DeepCleanAlongWall", False)),
+                "supports_auto_empty": True,
+                "supports_mop_wash": True,
+                "supports_mop_dry": True,
                 "dock": {
                     "G40AutoDustCollection": mapped_dps.get("G40AutoDustCollection"),
+                    "clean_water_pct": clean_water,
+                    "dirty_water_pct": dirty_water,
                 },
             },
         )
@@ -256,7 +323,10 @@ class EufyCleanAdapter(BaseApplianceAdapter):
     ) -> None:
         params = params or {}
         if command == CMD_START:
-            dps: dict[str, Any] = {"2": True, "5": "auto"}
+            if params.get("rooms") or params.get("segments"):
+                dps: dict[str, Any] = {"5": "select_room", "152": params.get("rooms") or params.get("segments")}
+            else:
+                dps = {"2": True, "5": "auto"}
         elif command == CMD_PAUSE:
             dps = {"2": False}
         elif command == CMD_STOP:
@@ -269,8 +339,17 @@ class EufyCleanAdapter(BaseApplianceAdapter):
             dps = {"152": command}
         elif command == CMD_SET_PROGRAM:
             dps = {"5": "select_room", "152": params.get("rooms", [])}
+        elif command == CMD_SET_CHILD_LOCK:
+            dps = {"120": bool(params.get("enabled", True))}
         elif command == CMD_SET_OPTION:
-            dps = dict(params)
+            if "option" in params:
+                opt = str(params["option"])
+                val = params.get("value")
+                if opt in ("boost_iq", "DeepCleanAlongWall", "ozone_sterilization", "do_not_disturb"):
+                    val = str(val).lower() in ("on", "true", "1") or val is True
+                dps = {_EUFY_OPT_TO_DPS.get(opt, opt): val}
+            else:
+                dps = dict(params)
         elif command == CMD_RESET_CONSUMABLE:
             dps = {"reset_consumable": params.get("key", "rolling_brush")}
         else:

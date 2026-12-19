@@ -29,27 +29,27 @@
 
 ## 🏷️ Les 19 marques supportées / Supported Brands
 
-| Clé (`brand`) | Écosystème / Marques | Catégories principales | Mode Local | Authentification |
+| Clé (`brand`) | Écosystème / Marques | Catégories & Fonctionnalités `v1.2.0` | Mode Local | Authentification |
 | :--- | :--- | :--- | :---: | :--- |
-| `home_connect` | **Home Connect** (Bosch / Siemens / Neff / Gaggenau) | Lavage, Vaisselle, Cuisson, Froid, Café | ✅ | OAuth Token |
-| `miele` | **Miele** | Lavage, Vaisselle, Cuisson, Froid, Café | ✅ | OAuth Credentials |
-| `hon` | **hOn** (Haier / Candy / Hoover) | Lavage, Vaisselle, Cuisson, Froid | ❌ (Cloud) | Identifiants |
-| `whirlpool` | **Whirlpool** (KitchenAid / Hotpoint / Maytag) | Lavage, Vaisselle, Cuisson, Froid | ❌ (Cloud) | Identifiants |
-| `homewhiz` | **HomeWhiz** (Beko / Grundig) | Lavage, Vaisselle, Cuisson, Froid | ✅ | Identifiants |
-| `electrolux` | **Electrolux / AEG / Zanussi** | Lavage, Vaisselle, Cuisson, Air | ✅ | Identifiants |
-| `connectlife` | **ConnectLife** (Hisense / Gorenje / ASKO) | Lavage, Vaisselle, Cuisson, Froid | ❌ (Cloud) | Identifiants |
-| `smartthings` | **Samsung SmartThings** | Lavage, Vaisselle, Cuisson, Froid, Robots | ✅ | OAuth Token |
-| `lg_thinq` | **LG ThinQ** | Lavage, Vaisselle, Froid, Air | ✅ | OAuth Token |
-| `liebherr` | **Liebherr SmartDevice** | Froid & Cave à vin | ✅ | Local ou Token |
-| `cookidoo` | **Thermomix Cookidoo** | Cuisson & Cuisine | ❌ (Cloud) | Identifiants |
-| `homeid` | **Philips HomeID** (Versuni) | Café, Cuisson (Airfryer), Traitement de l'air | ✅ | Local ou Identifiants |
-| `dyson` | **MyDyson** | Traitement de l'air, Aspirateurs | ✅ | Local ou Identifiants |
-| `dreame` | **Dreamehome** | Robots Aspirateurs | ✅ | Identifiants |
-| `roborock` | **Roborock** | Robots Aspirateurs | ✅ | Identifiants |
-| `irobot` | **iRobot Home** (Roomba / Braava) | Robots Aspirateurs | ✅ | Local ou Identifiants |
-| `ecovacs` | **ECOVACS HOME** (Deebot / Winbot) | Robots Aspirateurs | ❌ (Cloud) | Identifiants |
-| `eufy_clean` | **eufy Clean** | Robots Aspirateurs | ✅ | Identifiants |
-| `narwal` | **Narwal** | Robots Aspirateurs | ❌ (Cloud) | Identifiants |
+| `home_connect` | **Home Connect** (Bosch / Siemens / Neff / Gaggenau) | Lavage, Vaisselle, Cuisson (sonde à cœur), Froid multi-zones, Café, Robots, Air, `/programs/available` | ✅ | OAuth Token |
+| `miele` | **Miele** | Lavage, Vaisselle, Cuisson (sonde, plaques, hotte), Froid multi-zones, Café, Robots, `/programs` & `/actions` | ✅ | OAuth Credentials |
+| `hon` | **hOn** (Haier / Candy / Hoover) | Lavage, Vaisselle, Cuisson, Froid & Cave multi-zones, Air (PM2.5/PM10/VOC), Robots, Café | ❌ (Cloud) | Identifiants |
+| `whirlpool` | **Whirlpool** (KitchenAid / Hotpoint / Maytag) | Lavage (Load & Go), Vaisselle, Cuisson (double cavité + sonde), Froid multi-zones, Air | ❌ (Cloud) | Identifiants |
+| `homewhiz` | **HomeWhiz** (Beko / Grundig) | Lavage, Séchage, Vaisselle, Cuisson, Froid (tables officielles Arcelik, AutoDose, énergie) | ✅ | Identifiants |
+| `electrolux` | **Electrolux / AEG / Zanussi** | Lavage (AutoDose), Vaisselle, Cuisson (sonde/hotte), Froid multi-zones, Purificateurs Pure A9, Robots | ✅ | Identifiants |
+| `connectlife` | **ConnectLife** (Hisense / Gorenje / ASKO) | Lavage, Vaisselle (AutoDose), Cuisson (sonde), Froid & Cave 3 zones, Clim/Déshumidificateurs | ❌ (Cloud) | Identifiants |
+| `smartthings` | **Samsung SmartThings** | Lavage, Vaisselle, Cuisson (sonde), Froid multi-composants, Air (PM2.5/AQI), Robots, ShoeDresser | ✅ | OAuth Token |
+| `lg_thinq` | **LG ThinQ** | Lavage (WashTower/Styler), Vaisselle, Froid multi-zones, Air (PuriCare PM2.5), Robots, profils dynamiques | ✅ | OAuth Token |
+| `liebherr` | **Liebherr SmartDevice** | Froid & Cave à vin (BioFreshPlus, AutoDoor, BottleTimer, DisplayLock, filtres FreshAir/Eau) | ✅ | Local ou Token |
+| `cookidoo` | **Thermomix Cookidoo** | TM5/TM6/TM7 (19 modes, Thermomix Sensor sonde à cœur, Thermomix Friend, MyWeek) | ❌ (Cloud) | Identifiants |
+| `homeid` | **Philips HomeID** (Versuni) | Purificateurs Condor LAN, Robots HomeRun, Airfryer (sonde), Café Barista/LatteGo, Pet Series | ✅ | Local ou Identifiants |
+| `dyson` | **MyDyson** | Purificateurs/Chauffages/Humidificateurs (tact/hact/hmax/fnsp/fdir), Robots 360, WashG1 | ✅ | Local ou Identifiants |
+| `dreame` | **Dreamehome** | Robots Aspirateurs/Laveurs (MopExtend, lavage eau chaude, protocoles MIoT, surface m²), Purificateurs | ✅ | Identifiants |
+| `roborock` | **Roborock** | Robots Aspirateurs/Laveurs (SmartPlan, FlexiArm, surface m², phases), Lave-linge Zeo | ✅ | Identifiants |
+| `irobot` | **iRobot Home** (Roomba / Braava) | Robots Roomba/Combo 10 Max (pmap par pièce, SmartScrub, AutoWash, codes erreur détaillés) | ✅ | Local ou Identifiants |
+| `ecovacs` | **ECOVACS HOME** (Deebot / Winbot / AIRBOT) | Robots Deebot OMNI (TruEdge, lavage eau chaude), Winbot, Purificateurs AIRBOT | ❌ (Cloud) | Identifiants |
+| `eufy_clean` | **eufy Clean** | Robots X10 Pro Omni / S1 Pro (BoostIQ, pression serpillière, ozone, réservoirs, DPS Tuya complets) | ✅ | Identifiants |
+| `narwal` | **Narwal** | Robots Freo X/Z Ultra (DirtSense, EdgeSwing, plinthes, lavage eau chaude, verrou station) | ❌ (Cloud) | Identifiants |
 
 ---
 

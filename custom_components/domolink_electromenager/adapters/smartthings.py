@@ -7,9 +7,15 @@ from typing import Any
 import aiohttp
 
 from ..const import (
+    CMD_DOCK_EMPTY,
+    CMD_DOCK_RETURN,
     CMD_PAUSE,
     CMD_POWER_OFF,
     CMD_POWER_ON,
+    CMD_RESET_CONSUMABLE,
+    CMD_SET_CHILD_LOCK,
+    CMD_SET_DELAY_START,
+    CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_SET_TEMPERATURE,
     CMD_START,
@@ -19,7 +25,7 @@ from ..const import (
     CONF_TOKEN,
     CONF_USE_LOCAL,
 )
-from ..models import ApplianceCategory, ApplianceDevice
+from ..models import ApplianceCategory, ApplianceDevice, ConsumableItem
 from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 
 SMARTTHINGS_API_BASE = "https://api.smartthings.com/v1"
@@ -32,11 +38,17 @@ _OIC_TYPE_MAP: dict[str, ApplianceCategory] = {
     "oic.d.oven": ApplianceCategory.COOKING,
     "oic.d.range": ApplianceCategory.COOKING,
     "oic.d.microwave": ApplianceCategory.COOKING,
+    "oic.d.hood": ApplianceCategory.COOKING,
+    "oic.d.cooktop": ApplianceCategory.COOKING,
     "oic.d.refrigerator": ApplianceCategory.REFRIGERATION,
+    "oic.d.winecellar": ApplianceCategory.REFRIGERATION,
     "oic.d.robotcleaner": ApplianceCategory.ROBOT_VACUUM,
     "oic.d.airconditioner": ApplianceCategory.AIR_TREATMENT,
     "oic.d.airpurifier": ApplianceCategory.AIR_TREATMENT,
+    "oic.d.dehumidifier": ApplianceCategory.AIR_TREATMENT,
+    "oic.d.waterpurifier": ApplianceCategory.OTHER,
     "x.com.samsung.d.shoedresser": ApplianceCategory.LAUNDRY,
+    "x.com.samsung.d.airdresser": ApplianceCategory.LAUNDRY,
 }
 
 
@@ -149,7 +161,8 @@ class SmartThingsAdapter(BaseApplianceAdapter):
         oic_type = str(ocf.get("ocfDeviceType") or raw.get("deviceTypeName") or "").lower()
         category = _OIC_TYPE_MAP.get(oic_type, self.infer_category(oic_type or raw.get("label")))
 
-        main = (status_payload or {}).get("components", {}).get("main", {})
+        components = (status_payload or {}).get("components", {})
+        main = components.get("main", {})
         cap_names = list(main.keys())
         self._device_caps[dev_id] = cap_names
 
@@ -221,6 +234,92 @@ class SmartThingsAdapter(BaseApplianceAdapter):
         energy_total = self._as_float(main.get("energyMeter", {}).get("energy", {}).get("value"))
 
         remote_val = main.get("remoteControlStatus", {}).get("remoteControlEnabled", {}).get("value")
+        child_lock_val = main.get("samsungce.kidsLock", {}).get("lockState", {}).get("value")
+        child_lock = (
+            str(child_lock_val).lower() == "locked"
+            if child_lock_val is not None
+            else None
+        )
+
+        # Multi-component temperature zones (cooler, freezer, cvroom, upper, lower)
+        zones: list[dict[str, Any]] = []
+        for comp_id, z_label in (
+            ("cooler", "Réfrigérateur"),
+            ("freezer", "Congélateur"),
+            ("cvroom", "Zone convertible"),
+            ("upper", "Cavité supérieure"),
+            ("lower", "Cavité inférieure"),
+        ):
+            comp = components.get(comp_id)
+            if not isinstance(comp, dict):
+                continue
+            c_temp = self._as_float(comp.get("temperatureMeasurement", {}).get("temperature", {}).get("value"))
+            t_temp = self._as_float(
+                comp.get("thermostatCoolingSetpoint", {}).get("coolingSetpoint", {}).get("value")
+                or comp.get("ovenSetpoint", {}).get("ovenSetpoint", {}).get("value")
+            )
+            if c_temp is not None or t_temp is not None:
+                zones.append({"name": z_label, "current_temp": c_temp, "target_temp": t_temp})
+
+        # Cycles & options
+        program_name = (
+            main.get("samsungce.washerCycle", {}).get("washerCycle", {}).get("value")
+            or main.get("samsungce.dryerCycle", {}).get("dryerCycle", {}).get("value")
+            or main.get("samsungce.dishwasherOperation", {}).get("dishwasherCourse", {}).get("value")
+            or main.get("ovenMode", {}).get("ovenMode", {}).get("value")
+            or main.get("airConditionerMode", {}).get("airConditionerMode", {}).get("value")
+        )
+        supported_programs = list(
+            main.get("samsungce.washerCycle", {}).get("supportedWasherCycles", {}).get("value")
+            or main.get("samsungce.dryerCycle", {}).get("supportedDryerCycles", {}).get("value")
+            or main.get("ovenMode", {}).get("supportedOvenModes", {}).get("value")
+            or main.get("airConditionerMode", {}).get("supportedAcModes", {}).get("value")
+            or []
+        )
+        supported_options: dict[str, list[str]] = {}
+        spin_speed = main.get("samsungce.washerSpinLevel", {}).get("spinLevel", {}).get("value")
+        if main.get("samsungce.washerSpinLevel", {}).get("supportedSpinLevels", {}).get("value"):
+            supported_options["spin_speed"] = list(main["samsungce.washerSpinLevel"]["supportedSpinLevels"]["value"])
+        dryness_level = main.get("samsungce.dryerDryLevel", {}).get("dryLevel", {}).get("value")
+        if main.get("samsungce.dryerDryLevel", {}).get("supportedDryLevels", {}).get("value"):
+            supported_options["dryness_level"] = list(main["samsungce.dryerDryLevel"]["supportedDryLevels"]["value"])
+        if "custom.fridgeMode" in main or "refrigeration" in main or category == ApplianceCategory.REFRIGERATION:
+            supported_options["holiday"] = ["on", "off"]
+            supported_options["rapid_cooling"] = ["on", "off"]
+            supported_options["rapid_freezing"] = ["on", "off"]
+
+        # Air quality, humidity, probe, battery
+        pm25 = self._as_float(
+            main.get("fineDustSensor", {}).get("fineDustLevel", {}).get("value")
+            or main.get("dustSensor", {}).get("fineDustLevel", {}).get("value")
+        )
+        pm10 = self._as_float(main.get("dustSensor", {}).get("dustLevel", {}).get("value"))
+        pm1 = self._as_float(main.get("veryFineDustSensor", {}).get("veryFineDustLevel", {}).get("value"))
+        humidity = self._as_float(main.get("relativeHumidityMeasurement", {}).get("humidity", {}).get("value"))
+        aqi = main.get("airQualitySensor", {}).get("airQuality", {}).get("value")
+        air_quality = (
+            {"aqi": aqi, "pm25": pm25, "pm10": pm10, "pm1": pm1, "humidity": humidity}
+            if any(v is not None for v in (aqi, pm25, pm10, pm1))
+            else None
+        )
+        core_temp = self._as_float(main.get("samsungce.meatProbe", {}).get("temperature", {}).get("value"))
+        core_target = self._as_float(main.get("samsungce.meatProbe", {}).get("targetTemperature", {}).get("value"))
+        battery_pct = main.get("battery", {}).get("battery", {}).get("value")
+        hood_speed = main.get("samsungce.hoodFanSpeed", {}).get("hoodFanSpeed", {}).get("value")
+
+        # Consumables
+        consumables: list[ConsumableItem] = []
+        for cap_k, c_key, c_label in (
+            ("custom.waterFilter", "water_filter", "Filtre à eau"),
+            ("custom.hepaFilter", "hepa_filter", "Filtre HEPA"),
+            ("custom.deodorFilter", "deodor_filter", "Filtre désodorisant"),
+            ("samsungce.robotCleanerDustBag", "dust_bag", "Sac Clean Station"),
+        ):
+            if cap_k in main:
+                usage = main[cap_k].get("waterFilterUsage", main[cap_k].get("filterUsage", main[cap_k].get("usage", {})))
+                val = usage.get("value") if isinstance(usage, dict) else None
+                if val is not None:
+                    consumables.append(self.build_consumable(c_key, c_label, max(0, 100 - int(val)), resettable=True))
 
         return ApplianceDevice(
             uid=self.make_uid(dev_id),
@@ -235,22 +334,38 @@ class SmartThingsAdapter(BaseApplianceAdapter):
             connection_mode="local" if self.config.get(CONF_USE_LOCAL) and self.config.get(CONF_HOST) else "cloud_rest",
             online=True,
             state=self.normalize_state(raw_state),
+            program_name=str(program_name) if program_name is not None else None,
             program_phase=str(program_phase) if program_phase is not None else None,
             remaining_seconds=remaining_seconds,
             target_temp=target_temp,
             current_temp=current_temp,
+            spin_speed=str(spin_speed) if spin_speed is not None else None,
+            dryness_level=str(dryness_level) if dryness_level is not None else None,
             supports_power="switch" in main,
             is_on=is_on,
             supports_start_pause=True,
             supports_stop=True,
             remote_start_ready=bool(remote_val) if remote_val is not None else None,
+            child_lock=child_lock,
             door_open=door_open,
+            supported_programs=[str(p) for p in supported_programs],
+            supported_options=supported_options,
             power_w=power_w,
             energy_kwh_total=energy_total,
+            consumables=consumables,
             extra={
                 "oic_device_type": oic_type,
                 "capabilities": cap_names,
                 "always_on_sensing": always_on,
+                "zones": zones,
+                "air_quality": air_quality,
+                "pm25": pm25,
+                "humidity": humidity,
+                "core_temp": core_temp,
+                "core_target_temp": core_target,
+                "battery": battery_pct,
+                "battery_pct": battery_pct,
+                "speed_pct": hood_speed,
             },
         )
 
@@ -322,12 +437,95 @@ class SmartThingsAdapter(BaseApplianceAdapter):
                 "arguments": [params.get("program")],
             }
         elif command == CMD_SET_TEMPERATURE:
+            if "thermostatCoolingSetpoint" in caps:
+                st_cmd = {
+                    "component": params.get("component", "main"),
+                    "capability": "thermostatCoolingSetpoint",
+                    "command": "setCoolingSetpoint",
+                    "arguments": [params.get("temperature")],
+                }
+            else:
+                st_cmd = {
+                    "component": "main",
+                    "capability": "ovenOperatingState",
+                    "command": "start",
+                    "arguments": [{"setpoint": params.get("temperature")}],
+                }
+        elif command == CMD_SET_CHILD_LOCK:
             st_cmd = {
                 "component": "main",
-                "capability": "ovenOperatingState",
-                "command": "start",
-                "arguments": [{"setpoint": params.get("temperature")}],
+                "capability": "samsungce.kidsLock",
+                "command": "lock" if params.get("enabled", True) else "unlock",
+                "arguments": [],
             }
+        elif command == CMD_DOCK_RETURN:
+            st_cmd = {
+                "component": "main",
+                "capability": "robotCleanerMovement",
+                "command": "setRobotCleanerMovement",
+                "arguments": ["homing"],
+            }
+        elif command == CMD_DOCK_EMPTY:
+            st_cmd = {
+                "component": "main",
+                "capability": "samsungce.dustbinStatus",
+                "command": "empty",
+                "arguments": [],
+            }
+        elif command == CMD_RESET_CONSUMABLE:
+            key = str(params.get("key", "water_filter"))
+            cap = "custom.hepaFilter" if "hepa" in key else ("custom.deodorFilter" if "deodor" in key else "custom.waterFilter")
+            st_cmd = {
+                "component": "main",
+                "capability": cap,
+                "command": "resetFilter",
+                "arguments": [],
+            }
+        elif command == CMD_SET_OPTION:
+            opt = str(params.get("option", ""))
+            val = params.get("value")
+            if opt == "holiday":
+                st_cmd = {
+                    "component": "main",
+                    "capability": "custom.fridgeMode",
+                    "command": "setFridgeMode",
+                    "arguments": ["vacation" if str(val).lower() in ("true", "1", "on") or val is True else "normal"],
+                }
+            elif opt == "rapid_cooling":
+                st_cmd = {
+                    "component": "main",
+                    "capability": "refrigeration",
+                    "command": "setRapidCooling",
+                    "arguments": [str(val).lower() in ("true", "1", "on") or val is True],
+                }
+            elif opt == "rapid_freezing":
+                st_cmd = {
+                    "component": "main",
+                    "capability": "refrigeration",
+                    "command": "setRapidFreezing",
+                    "arguments": [str(val).lower() in ("true", "1", "on") or val is True],
+                }
+            elif opt == "spin_speed":
+                st_cmd = {
+                    "component": "main",
+                    "capability": "samsungce.washerSpinLevel",
+                    "command": "setSpinLevel",
+                    "arguments": [val],
+                }
+            elif opt == "dryness_level":
+                st_cmd = {
+                    "component": "main",
+                    "capability": "samsungce.dryerDryLevel",
+                    "command": "setDryLevel",
+                    "arguments": [val],
+                }
+            else:
+                st_cmd = {
+                    "component": "main",
+                    "capability": op_cap,
+                    "command": opt,
+                    "arguments": [val] if val is not None else [],
+                }
         else:
             raise ValueError(f"Unsupported SmartThings command: {command}")
 

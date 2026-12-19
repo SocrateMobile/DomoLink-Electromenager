@@ -7,9 +7,12 @@ from typing import Any
 import aiohttp
 
 from ..const import (
+    CMD_DOCK_RETURN,
     CMD_PAUSE,
     CMD_POWER_OFF,
     CMD_POWER_ON,
+    CMD_RESET_CONSUMABLE,
+    CMD_SET_CHILD_LOCK,
     CMD_SET_DELAY_START,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
@@ -20,7 +23,7 @@ from ..const import (
     CONF_TOKEN,
     CONF_USERNAME,
 )
-from ..models import ApplianceCategory, ApplianceDevice
+from ..models import ApplianceAlert, ApplianceCategory, ApplianceDevice, ConsumableItem
 from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 
 HON_API_BASE = "https://api-iot.he.services"
@@ -32,10 +35,27 @@ _HON_TYPE_MAP: dict[str, ApplianceCategory] = {
     "WD": ApplianceCategory.LAUNDRY,
     "DW": ApplianceCategory.DISHWASHER,
     "OV": ApplianceCategory.COOKING,
+    "IH": ApplianceCategory.COOKING,
+    "HO": ApplianceCategory.COOKING,
+    "MW": ApplianceCategory.COOKING,
     "REF": ApplianceCategory.REFRIGERATION,
+    "FZ": ApplianceCategory.REFRIGERATION,
     "WC": ApplianceCategory.REFRIGERATION,
     "AC": ApplianceCategory.AIR_TREATMENT,
     "AP": ApplianceCategory.AIR_TREATMENT,
+    "DH": ApplianceCategory.AIR_TREATMENT,
+    "RVC": ApplianceCategory.ROBOT_VACUUM,
+    "CM": ApplianceCategory.COFFEE,
+    "WH": ApplianceCategory.OTHER,
+}
+
+_HON_PROGRAMS_BY_TYPE: dict[ApplianceCategory, list[str]] = {
+    ApplianceCategory.LAUNDRY: ["Cotton", "Eco 40-60", "Synthetics", "Rapid 14'", "Wool", "Steam Refresh"],
+    ApplianceCategory.DISHWASHER: ["Eco 45°", "Universal 60°", "Intensive 75°", "Rapid 35'", "Prewash"],
+    ApplianceCategory.COOKING: ["Conventional", "Fan Assisted", "Multi-level", "Grill", "Pyrolysis"],
+    ApplianceCategory.REFRIGERATION: ["Normal", "Eco", "SuperCool", "SuperFreeze", "Holiday"],
+    ApplianceCategory.AIR_TREATMENT: ["Auto", "Cool", "Heat", "Dry", "Fan", "Sleep"],
+    ApplianceCategory.ROBOT_VACUUM: ["Auto", "Edge", "Spot", "Turbo"],
 }
 
 _MACH_MODE_MAP: dict[int, str] = {
@@ -184,7 +204,70 @@ class HonAdapter(BaseApplianceAdapter):
         rem_min = params.get("remainingTimeMM")
         delay_min = params.get("delayTime")
         temp_val = params.get("tempSelZ1") or params.get("temp") or params.get("tempSel")
-        cur_temp = params.get("tempEnv") or params.get("tempLevel")
+        cur_temp = params.get("tempEnv") or params.get("tempLevel") or params.get("tempZ1")
+
+        zones: list[dict[str, Any]] = []
+        for z_idx in (1, 2, 3):
+            zc = params.get(f"tempZ{z_idx}")
+            zt = params.get(f"tempSelZ{z_idx}")
+            zh = params.get(f"humidityZ{z_idx}")
+            if zc is not None or zt is not None or zh is not None:
+                zones.append({
+                    "name": f"Zone {z_idx}",
+                    "current_temp": float(zc) if zc is not None else None,
+                    "target_temp": float(zt) if zt is not None else None,
+                    "humidity_pct": int(zh) if zh is not None else None,
+                })
+
+        pm25 = params.get("pm25")
+        pm10 = params.get("pm10")
+        voc = params.get("voc")
+        humidity = params.get("humidityIndoor") or params.get("humidityZ1")
+        air_quality = (
+            {
+                "aqi": params.get("airQuality"),
+                "pm25": pm25,
+                "pm10": pm10,
+                "voc": voc,
+                "humidity": humidity,
+            }
+            if any(v is not None for v in (pm25, pm10, voc, params.get("airQuality")))
+            else None
+        )
+
+        consumables: list[ConsumableItem] = []
+        for p_key, c_key, c_label in (
+            ("detergentStatus", "detergent", "AutoDose Lessive"),
+            ("softenerStatus", "softener", "AutoDose Adoucissant"),
+            ("dustFilterStatus", "dust_filter", "Filtre poussière"),
+            ("antiBacterialFilterStatus", "antibacterial_filter", "Filtre antibactérien"),
+        ):
+            if params.get(p_key) is not None:
+                consumables.append(self.build_consumable(c_key, c_label, int(params[p_key]), resettable=True))
+
+        alerts: list[ApplianceAlert] = []
+        if params.get("saltStatus") in ("0", 0, "EMPTY"):
+            alerts.append(self.build_alert("salt_empty", "warning", "Sel régénérant bas"))
+        if params.get("rinseAidStatus") in ("0", 0, "EMPTY"):
+            alerts.append(self.build_alert("rinse_aid_empty", "warning", "Liquide de rinçage bas"))
+        err_code = params.get("errCode") or params.get("faultCode")
+        if err_code and str(err_code) not in ("0", "00"):
+            alerts.append(self.build_alert(f"hon_err_{err_code}", "critical", f"Code défaut hOn : {err_code}"))
+
+        supported_options: dict[str, list[str]] = {}
+        if category == ApplianceCategory.LAUNDRY:
+            supported_options["spin_speed"] = ["400", "800", "1000", "1200", "1400"]
+            supported_options["steam_level"] = ["0", "1", "2", "3"]
+        elif category == ApplianceCategory.REFRIGERATION:
+            supported_options["holiday"] = ["true", "false"]
+            supported_options["super_cool"] = ["true", "false"]
+            supported_options["super_freeze"] = ["true", "false"]
+        elif category == ApplianceCategory.AIR_TREATMENT:
+            supported_options["wind_speed"] = ["1", "2", "3", "4", "auto"]
+            supported_options["silent_mode"] = ["on", "off"]
+
+        battery_pct = params.get("batteryLevel")
+        core_temp = params.get("tempProbe")
 
         return ApplianceDevice(
             uid=self.make_uid(mac),
@@ -215,13 +298,22 @@ class HonAdapter(BaseApplianceAdapter):
             remote_start_ready=bool(int(params.get("remoteCtrValid", 0))) if params.get("remoteCtrValid") is not None else None,
             child_lock=bool(int(params.get("lockStatus", 0))) if params.get("lockStatus") is not None else None,
             door_open=bool(int(params.get("doorStatus", 0))) if params.get("doorStatus") is not None else None,
+            supported_programs=list(_HON_PROGRAMS_BY_TYPE.get(category, [])),
+            supported_options=supported_options,
             energy_kwh_total=float(params["totalEnergy"]) if params.get("totalEnergy") is not None else None,
             power_w=float(params["currentPower"]) if params.get("currentPower") is not None else None,
+            consumables=consumables,
+            alerts=alerts,
             extra={
                 "appliance_type": app_type,
                 "quick_mode_z1": params.get("quickModeZ1"),
-                "pm25": params.get("pm25"),
-                "air_quality": params.get("airQuality"),
+                "zones": zones,
+                "pm25": pm25,
+                "humidity": humidity,
+                "air_quality": air_quality,
+                "core_temp": float(core_temp) if core_temp is not None else None,
+                "battery": battery_pct,
+                "battery_pct": battery_pct,
                 "parameters": params,
             },
         )
@@ -268,10 +360,39 @@ class HonAdapter(BaseApplianceAdapter):
             cmd_params["tempSelZ1"] = params.get("temperature")
         elif command == CMD_SET_DELAY_START:
             cmd_name = "settings"
-            cmd_params["delayTime"] = int(params.get("seconds", 0)) // 60
+            mins = (
+                int(params["seconds"]) // 60
+                if "seconds" in params
+                else int(params.get("minutes", 0))
+            )
+            cmd_params["delayTime"] = mins
+        elif command == CMD_SET_CHILD_LOCK:
+            cmd_name = "settings"
+            cmd_params["lockStatus"] = 1 if params.get("enabled", True) else 0
+        elif command == CMD_DOCK_RETURN:
+            cmd_name = "charge"
+        elif command == CMD_RESET_CONSUMABLE:
+            cmd_name = "settings"
+            cmd_params[f"reset_{params.get('key', 'filter')}"] = 1
         elif command == CMD_SET_OPTION:
             cmd_name = "settings"
-            cmd_params.update(params)
+            if "option" in params:
+                opt = str(params["option"])
+                val = params.get("value")
+                is_true = str(val).lower() in ("true", "1", "on") or val is True
+                opt_map = {
+                    "holiday": ("holidayMode", 1 if is_true else 0),
+                    "super_cool": ("superCool", 1 if is_true else 0),
+                    "super_freeze": ("superFreeze", 1 if is_true else 0),
+                    "spin_speed": ("spinSpeed", val),
+                    "steam_level": ("steamLevel", val),
+                    "wind_speed": ("windSpeed", val),
+                    "silent_mode": ("silentMode", 1 if is_true else 0),
+                }
+                mapped_k, mapped_v = opt_map.get(opt, (opt, val))
+                cmd_params[mapped_k] = mapped_v
+            else:
+                cmd_params.update(params)
         else:
             raise ValueError(f"Unsupported hOn command: {command}")
 

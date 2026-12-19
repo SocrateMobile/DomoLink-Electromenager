@@ -12,6 +12,7 @@ from ..const import (
     CMD_DOCK_WASH_MOP,
     CMD_PAUSE,
     CMD_RESET_CONSUMABLE,
+    CMD_SET_CHILD_LOCK,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_START,
@@ -125,6 +126,12 @@ class EcovacsAdapter(BaseApplianceAdapter):
 
     def _normalize_device(self, native_id: str, raw: dict[str, Any]) -> ApplianceDevice:
         status = raw.get("status") or {}
+        model_str = str(raw.get("deviceName") or raw.get("model") or "Deebot")
+        category = (
+            ApplianceCategory.AIR_TREATMENT
+            if "airbot" in model_str.lower()
+            else ApplianceCategory.ROBOT_VACUUM
+        )
         state = self.normalize_state(status.get("state") or raw.get("state"))
 
         station = status.get("station") or {}
@@ -159,6 +166,8 @@ class EcovacsAdapter(BaseApplianceAdapter):
                     f"Obstacle AIVI détecté : {aivi.get('label', 'objet')}",
                 )
             )
+        if station.get("cleaning_solution_low"):
+            alerts.append(self.build_alert("cleaning_solution_low", "warning", "Solution nettoyante basse"))
 
         lifespan = status.get("lifespan") or {}
         consumables: list[ConsumableItem] = [
@@ -178,6 +187,19 @@ class EcovacsAdapter(BaseApplianceAdapter):
                 "mop_pad", "Patins serpillière", int(lifespan.get("mop", 100)), True
             ),
         ]
+        for l_key, c_key, c_label in (
+            ("unitCare", "unit_care", "Entretien unité"),
+            ("cleaningSolution", "cleaning_solution", "Solution nettoyante"),
+            ("deodorizer", "deodorizer", "Désodorisant"),
+            ("dustBag", "dust_bag", "Sac station OMNI"),
+        ):
+            if l_key in lifespan:
+                consumables.append(self.build_consumable(c_key, c_label, int(lifespan[l_key]), True))
+
+        bat = status.get("battery")
+        suction = status.get("suction_speed")
+        aq = status.get("air_quality")
+        child_lock_raw = status.get("child_lock")
 
         return ApplianceDevice(
             uid=self.make_uid(native_id),
@@ -186,27 +208,44 @@ class EcovacsAdapter(BaseApplianceAdapter):
             brand=self.brand_key,
             brand_display=self.display_name,
             adapter=self.brand_key,
-            model=str(raw.get("deviceName") or raw.get("model") or "Deebot"),
+            model=model_str,
             name=str(raw.get("nick") or raw.get("name") or f"Deebot {native_id}"),
-            category=ApplianceCategory.ROBOT_VACUUM,
+            category=category,
             room=raw.get("room"),
             connection_mode="cloud_mqtt",
             online=bool(raw.get("online", True)),
             state=state,
             program_name=str(status.get("mop_mode") or "sweep_and_mop"),
+            elapsed_seconds=int(status["time"]) if status.get("time") is not None else None,
             supports_start_pause=True,
             supports_stop=True,
-            supported_programs=["auto", "spot", "custom_area"],
+            child_lock=bool(child_lock_raw) if child_lock_raw is not None else None,
+            supported_programs=["auto", "spot", "custom_area", "edge", "yiko_ai"],
             supported_options={
+                "suction": ["quiet", "standard", "max", "max_plus"],
                 "suction_speed": ["quiet", "standard", "max", "max_plus"],
-                "mop_mode": ["sweep", "mop", "sweep_and_mop"],
+                "mop_mode": ["sweep", "mop", "sweep_and_mop", "mop_after_sweep"],
+                "water_level": ["low", "medium", "high", "ultrahigh"],
+                "tru_edge": ["on", "off"],
+                "hot_water_wash": ["on", "off"],
             },
             consumables=consumables,
             alerts=alerts,
             extra={
-                "battery_pct": status.get("battery"),
+                "battery": bat,
+                "battery_pct": bat,
+                "cleaned_area_m2": status.get("area"),
+                "suction": suction,
+                "suction_speed": suction,
+                "water_level": status.get("water_level"),
+                "tru_edge": status.get("tru_edge"),
+                "hot_water_wash": status.get("hot_water_wash"),
+                "air_quality": aq,
                 "rooms": raw.get("rooms", []),
                 "aivi": aivi,
+                "supports_auto_empty": True,
+                "supports_mop_wash": True,
+                "supports_mop_dry": True,
                 "dock": {
                     "CLEANWATER_TANK": clean_tank,
                     "DIRTYWATER_TANK": dirty_tank,
@@ -222,23 +261,28 @@ class EcovacsAdapter(BaseApplianceAdapter):
         params: dict[str, Any] | None = None,
     ) -> None:
         params = params or {}
-        cmd_map = {
-            CMD_START: "clean",
-            CMD_PAUSE: "pause",
-            CMD_STOP: "stop",
-            CMD_DOCK_RETURN: "charge",
-            CMD_DOCK_EMPTY: "empty_dust",
-            CMD_DOCK_WASH_MOP: "wash_mop",
-            CMD_DOCK_DRY_MOP: "dry_mop",
-            CMD_SET_PROGRAM: "spot_area",
-            CMD_SET_OPTION: "set_option",
-            CMD_RESET_CONSUMABLE: "reset_lifespan",
-        }
-        if command not in cmd_map:
-            raise AdapterConnectionError(f"Unsupported ECOVACS command: {command}")
+        if command == CMD_START and (params.get("rooms") or params.get("segments")):
+            cmd_key = "spot_area"
+        else:
+            cmd_map = {
+                CMD_START: "clean",
+                CMD_PAUSE: "pause",
+                CMD_STOP: "stop",
+                CMD_DOCK_RETURN: "charge",
+                CMD_DOCK_EMPTY: "empty_dust",
+                CMD_DOCK_WASH_MOP: "wash_mop",
+                CMD_DOCK_DRY_MOP: "dry_mop",
+                CMD_SET_PROGRAM: "spot_area",
+                CMD_SET_OPTION: "set_option",
+                CMD_SET_CHILD_LOCK: "set_child_lock",
+                CMD_RESET_CONSUMABLE: "reset_lifespan",
+            }
+            if command not in cmd_map:
+                raise AdapterConnectionError(f"Unsupported ECOVACS command: {command}")
+            cmd_key = cmd_map[command]
 
         await self._request(
             "POST",
             f"/devices/{appliance_id}/command",
-            {"cmd": cmd_map[command], "params": params, "mqHost": self._mq_host},
+            {"cmd": cmd_key, "params": params, "mqHost": self._mq_host},
         )

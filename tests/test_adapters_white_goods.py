@@ -815,3 +815,135 @@ def test_miele_extended_capabilities_and_commands() -> None:
 
     asyncio.run(adapter.async_execute_command("MIELE-FRIDGE", CMD_SET_PROGRAM, {"program": "SuperFroid"}))
     assert session.calls[-1]["json"] == {"programId": 28}
+
+
+def test_white_goods_apk_parity_extensions() -> None:
+    """Verify v1.2.0 APK-derived programs, zones, air quality, and options across white-goods adapters."""
+    from custom_components.domolink_electromenager.const import (
+        CMD_DOCK_RETURN,
+        CMD_RESET_CONSUMABLE,
+        CMD_SET_OPTION,
+    )
+
+    # 1. Home Connect: programs/available short-name mapping, zones, meat probe, holiday setting
+    hc_session = _MockSession(
+        [
+            (
+                "/homeappliances/HC-OV-1/programs/available",
+                _MockResponse(200, {"data": {"programs": [{"key": "Cooking.Oven.Program.HeatingMode.HotAir", "name": "HotAir"}]}}),
+            ),
+            (
+                "/homeappliances/HC-OV-1/status",
+                _MockResponse(200, {"data": {"status": [{"key": "Cooking.Oven.Status.MeatProbeTemperature", "value": 63.5}]}}),
+            ),
+            (
+                "/homeappliances",
+                _MockResponse(200, {"data": {"homeappliances": [{"haId": "HC-OV-1", "type": "Oven", "name": "Four Bosch"}]}}),
+            ),
+        ]
+    )
+    hc = HomeConnectAdapter(hc_session, {"token": "hc"}, "e_hc2")
+    hc_devs = asyncio.run(hc.async_fetch_appliances())
+    assert hc_devs[0].supported_programs == ["HotAir"]
+    assert hc_devs[0].extra["core_temp"] == 63.5
+    asyncio.run(hc.async_execute_command("HC-OV-1", CMD_SET_PROGRAM, {"program": "HotAir"}))
+    assert hc_session.calls[-1]["json"]["data"]["key"] == "Cooking.Oven.Program.HeatingMode.HotAir"
+    asyncio.run(hc.async_execute_command("HC-OV-1", CMD_SET_OPTION, {"option": "holiday", "value": True}))
+    assert "/settings/Refrigeration.Common.Setting.VacationMode" in hc_session.calls[-1]["url"]
+
+    # 2. LG ThinQ: profile courses, airState quality, refState zones, child lock & delay start
+    lg = LgThinqAdapter(_MockSession([]), {"token": "lg"}, "e_lg2")
+    lg_air = lg.normalize_appliance(
+        {"deviceId": "LG-AP", "deviceType": "AIR_PURIFIER", "alias": "LG PuriCare", "snapshot": {"online": True, "airState": {"state": "RUNNING", "windStrength": "HIGH", "airState.quality": {"PM2": 9, "overall": 1}, "humidity": 46}}},
+        profile={"Value": {"Course": {"type": "Enum", "option": {"1": "Auto", "2": "Booster"}}}},
+    )
+    assert lg_air.supported_programs == ["Auto", "Booster"]
+    assert lg_air.extra["pm25"] == 9
+    assert lg_air.extra["speed_pct"] == 90
+    asyncio.run(lg.async_execute_command("LG-AP", CMD_SET_CHILD_LOCK, {"enabled": True}))
+    assert lg.session.calls[-1]["json"]["dataValue"] == "CHILDLOCK_ON"
+
+    # 3. SmartThings: multi-component zones, dustSensor, kidsLock, holiday option
+    st_session = _MockSession([])
+    st = SmartThingsAdapter(st_session, {"token": "st"}, "e_st2")
+    st_fridge = st.normalize_appliance(
+        {"deviceId": "ST-RF", "ocf": {"ocfDeviceType": "oic.d.refrigerator"}},
+        {
+            "components": {
+                "main": {"samsungce.kidsLock": {"lockState": {"value": "locked"}}, "fineDustSensor": {"fineDustLevel": {"value": 12}}},
+                "cooler": {"temperatureMeasurement": {"temperature": {"value": 3}}},
+                "freezer": {"temperatureMeasurement": {"temperature": {"value": -18}}},
+            }
+        },
+    )
+    assert st_fridge.child_lock is True
+    assert len(st_fridge.extra["zones"]) == 2
+    assert st_fridge.extra["pm25"] == 12
+    asyncio.run(st.async_execute_command("ST-RF", CMD_SET_OPTION, {"option": "holiday", "value": True}))
+    assert st_session.calls[-1]["json"]["commands"][0]["command"] == "setFridgeMode"
+
+    # 4. hOn: zones, air quality, child lock & holiday option
+    hon_sess = _MockSession([])
+    hon = HonAdapter(hon_sess, {"token": "hon"}, "e_hon2")
+    hon_dev = hon.normalize_appliance(
+        {"macAddress": "00:11", "applianceTypeName": "WC"},
+        {"shadow": {"parameters": {"tempZ1": 12, "tempSelZ1": 12, "tempZ2": 7, "tempSelZ2": 7}}},
+    )
+    assert len(hon_dev.extra["zones"]) == 2
+    cmd_hol = hon.build_mqtt_command("00:11", CMD_SET_OPTION, {"option": "holiday", "value": True})
+    assert cmd_hol["parameters"]["holidayMode"] == 1
+
+    # 5. Whirlpool: US URL & zones & delay start
+    whr_sess = _MockSession([])
+    whr = WhirlpoolAdapter(whr_sess, {"token": "whr", "region": "us"}, "e_whr2")
+    assert whr._base_url() == "https://api.whrcloud.com"
+    whr_dev = whr.normalize_appliance(
+        {"SAID": "W2", "APPLIANCE_TYPE": "Refrigerator"},
+        {"attributes": {"Refrigerator_Temp": "4", "Freezer_Temp": "-18", "WaterFilter_UsagePct": "85"}},
+    )
+    assert len(whr_dev.extra["zones"]) == 2
+    assert whr_dev.consumables[0].key == "water_filter"
+    asyncio.run(whr.async_execute_command("W2", CMD_SET_DELAY_START, {"seconds": 1800}))
+    assert whr_sess.calls[-1]["json"]["command"] == {"Cavity_TimeSetDelayTime": "1800"}
+
+    # 6. HomeWhiz: named Arcelik programs & refrigerator zones
+    hw_sess = _MockSession([])
+    hw = HomeWhizAdapter(hw_sess, {"token": "hw"}, "e_hw2")
+    wfa_dw = [0] * 60
+    wfa_dw[35] = 20
+    wfa_dw[37] = 6  # Intensive 70
+    dw_dev = hw.normalize_appliance({"applianceId": "DW1", "applianceType": "DISHWASHER"}, {"wfa": wfa_dw})
+    assert dw_dev.program_name == "Intensive 70"
+    assert "Eco 50" in dw_dev.supported_programs
+    asyncio.run(hw.async_execute_command("DW1", CMD_SET_OPTION, {"option": "fastwash", "value": True}))
+    assert hw_sess.calls[-1]["json"] == {"index": 39, "value": 1}
+
+    # 7. Electrolux: Pure A9 air quality, zones & child lock
+    elx_sess = _MockSession([])
+    elx = ElectroluxAdapter(elx_sess, {"token": "elx"}, "e_elx2")
+    elx_ap = elx.normalize_appliance(
+        {"applianceId": "ELX-AP", "applianceData": {"applianceType": "AIR_PURIFIER"}},
+        {"properties": {"reported": {"pm25": 7, "Humidity": 48, "Fanspeed": 5, "Workmode": "Smart", "FilterLife": 92}}},
+    )
+    assert elx_ap.extra["pm25"] == 7
+    assert elx_ap.extra["speed_pct"] == 55
+    assert elx_ap.consumables[0].key == "filter_life"
+    asyncio.run(elx.async_execute_command("ELX-AP", CMD_SET_CHILD_LOCK, {"enabled": True}))
+    assert elx_sess.calls[-1]["json"] == {"childLock": True}
+
+    # 8. ConnectLife: ASKO / Hisense child lock & holiday option
+    cl_sess = _MockSession([])
+    cl = ConnectLifeAdapter(cl_sess, {"token": "cl"}, "e_cl2")
+    asyncio.run(cl.async_execute_command("CL1", CMD_SET_OPTION, {"option": "holiday", "value": True}))
+    assert cl_sess.calls[-1]["json"]["properties"] == {"HolidayMode": 1}
+
+    # 9. Miele: seconds delay_start & normalized zones
+    miele_sess = _MockSession([])
+    miele = MieleAdapter(miele_sess, {"token": "FR_tok"}, "e_m2")
+    miele_dev = miele.normalize_appliance(
+        "M1",
+        {"ident": {"type": {"value_raw": 21}}, "state": {"status": {"value_raw": 5}, "temperature": [{"value_raw": 400}, {"value_raw": -1800}]}},
+    )
+    assert len(miele_dev.extra["zones"]) == 2
+    asyncio.run(miele.async_execute_command("M1", CMD_SET_DELAY_START, {"seconds": 3600}))
+    assert miele_sess.calls[-1]["json"] == {"startTime": [1, 0]}

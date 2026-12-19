@@ -12,6 +12,7 @@ from ..const import (
     CMD_DOCK_WASH_MOP,
     CMD_PAUSE,
     CMD_RESET_CONSUMABLE,
+    CMD_SET_CHILD_LOCK,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_START,
@@ -130,6 +131,10 @@ class NarwalAdapter(BaseApplianceAdapter):
             alerts.append(
                 self.build_alert("dirty_water_full", "warning", "Réservoir eau sale plein")
             )
+        if station.get("detergent_empty"):
+            alerts.append(self.build_alert("detergent_empty", "warning", "Détergent Narwal vide"))
+        if station.get("dust_bag_full"):
+            alerts.append(self.build_alert("dust_bag_full", "warning", "Sac à poussière plein"))
 
         cons = status.get("consumables") or {}
         consumables: list[ConsumableItem] = [
@@ -164,6 +169,18 @@ class NarwalAdapter(BaseApplianceAdapter):
                 True,
             ),
         ]
+        for c_src, c_label in (
+            ("mop_pad", "Patins serpillière"),
+            ("detergent", "Cartouche détergent"),
+            ("dust_bag", "Sac à poussière"),
+            ("baseboard_rag", "Lingette plinthes"),
+        ):
+            if c_src in cons:
+                consumables.append(self.build_consumable(c_src, c_label, int(cons[c_src]), True))
+
+        bat = status.get("battery")
+        suction = status.get("suction_level")
+        child_lock_raw = station.get("child_lock", status.get("station_child_lock"))
 
         return ApplianceDevice(
             uid=self.make_uid(native_id),
@@ -180,8 +197,10 @@ class NarwalAdapter(BaseApplianceAdapter):
             online=bool(raw.get("online", True)),
             state=state,
             program_name=str(status.get("clean_mode") or "vacuum_and_mop"),
+            elapsed_seconds=int(status["clean_time"]) if status.get("clean_time") is not None else None,
             supports_start_pause=True,
             supports_stop=True,
+            child_lock=bool(child_lock_raw) if child_lock_raw is not None else None,
             supported_programs=[
                 "vacuum",
                 "mop",
@@ -190,14 +209,29 @@ class NarwalAdapter(BaseApplianceAdapter):
                 "freo_mind",
             ],
             supported_options={
-                "suction_level": ["quiet", "normal", "strong", "max"],
+                "suction": ["quiet", "normal", "strong", "super_strong", "max"],
+                "suction_level": ["quiet", "normal", "strong", "super_strong", "max"],
                 "mop_humidity": ["dry", "normal", "wet"],
+                "mop_downforce": ["7N", "12N", "auto"],
+                "carpet_strategy": ["lift_mop", "avoid", "boost_suction", "cross"],
+                "edge_swing": ["on", "off"],
+                "baseboard_cleaning": ["on", "off"],
             },
             consumables=consumables,
             alerts=alerts,
             extra={
-                "battery_pct": status.get("battery"),
+                "battery": bat,
+                "battery_pct": bat,
+                "cleaned_area_m2": status.get("clean_area"),
+                "suction": suction,
+                "suction_level": suction,
+                "dirt_sense_level": status.get("dirt_sense_level"),
+                "edge_swing": status.get("edge_swing"),
+                "hot_water_wash_temp": station.get("hot_water_wash_temp"),
                 "rooms": raw.get("rooms", []),
+                "supports_auto_empty": True,
+                "supports_mop_wash": True,
+                "supports_mop_dry": True,
                 "station_panel": station,
                 "dock": station,
             },
@@ -210,23 +244,28 @@ class NarwalAdapter(BaseApplianceAdapter):
         params: dict[str, Any] | None = None,
     ) -> None:
         params = params or {}
-        cmd_map = {
-            CMD_START: "start_clean",
-            CMD_PAUSE: "pause_clean",
-            CMD_STOP: "stop_clean",
-            CMD_DOCK_RETURN: "return_to_base",
-            CMD_DOCK_EMPTY: "auto_empty",
-            CMD_DOCK_WASH_MOP: "wash_mop",
-            CMD_DOCK_DRY_MOP: "dry_mop",
-            CMD_SET_PROGRAM: "clean_rooms",
-            CMD_SET_OPTION: "set_option",
-            CMD_RESET_CONSUMABLE: "reset_consumable",
-        }
-        if command not in cmd_map:
-            raise AdapterConnectionError(f"Unsupported Narwal command: {command}")
+        if command == CMD_START and (params.get("rooms") or params.get("segments")):
+            cmd_key = "clean_rooms"
+        else:
+            cmd_map = {
+                CMD_START: "start_clean",
+                CMD_PAUSE: "pause_clean",
+                CMD_STOP: "stop_clean",
+                CMD_DOCK_RETURN: "return_to_base",
+                CMD_DOCK_EMPTY: "auto_empty",
+                CMD_DOCK_WASH_MOP: "wash_mop",
+                CMD_DOCK_DRY_MOP: "dry_mop",
+                CMD_SET_PROGRAM: "clean_rooms",
+                CMD_SET_OPTION: "set_option",
+                CMD_SET_CHILD_LOCK: "set_child_lock",
+                CMD_RESET_CONSUMABLE: "reset_consumable",
+            }
+            if command not in cmd_map:
+                raise AdapterConnectionError(f"Unsupported Narwal command: {command}")
+            cmd_key = cmd_map[command]
 
         await self._request(
             "POST",
             f"/devices/{appliance_id}/command",
-            {"action": cmd_map[command], "params": params},
+            {"action": cmd_key, "params": params},
         )

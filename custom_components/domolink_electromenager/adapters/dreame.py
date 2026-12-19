@@ -14,6 +14,7 @@ from ..const import (
     CMD_DOCK_WASH_MOP,
     CMD_PAUSE,
     CMD_RESET_CONSUMABLE,
+    CMD_SET_CHILD_LOCK,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_START,
@@ -42,16 +43,30 @@ MIOT_PROPS: dict[tuple[int, int], str] = {
     (2, 1): "state_code",
     (2, 2): "error_code",
     (3, 1): "battery",
+    (4, 1): "cleaning_mode",
+    (4, 2): "cleaning_time_min",
+    (4, 3): "cleaned_area_m2",
     (4, 4): "suction_level",
     (4, 5): "water_level",
+    (4, 12): "carpet_boost",
     (4, 21): "dock_state",
     (4, 22): "auto_empty",
     (4, 23): "mop_wash",
     (4, 24): "hot_dry",
+    (4, 25): "carpet_avoidance",
+    (4, 36): "clean_genius",
+    (4, 46): "mop_extend",
+    (4, 50): "wash_water_temp",
+    (7, 1): "dnd_enabled",
+    (7, 4): "child_lock",
     (9, 1): "main_brush_pct",
     (10, 1): "side_brush_pct",
     (11, 1): "filter_pct",
+    (16, 1): "sensor_pct",
     (18, 1): "mop_pad_pct",
+    (19, 1): "silver_ion_pct",
+    (20, 1): "detergent_pct",
+    (21, 1): "dust_bag_pct",
 }
 
 DREAME_STATE_MAP = {
@@ -61,12 +76,47 @@ DREAME_STATE_MAP = {
     4: "error",
     5: "docked",
     6: "charging",
-    13: "running",
-    14: "docked",
+    7: "running",   # Mopping
+    8: "docked",    # Mop Drying
+    9: "docked",    # Mop Washing
+    10: "docked",   # Returning to wash
+    11: "running",  # Mapping
+    12: "running",  # Cleaning
+    13: "charging", # Charging Completed
+    14: "docked",   # Upgrading
+    21: "paused",   # Cleaning paused
+    22: "docked",   # Auto-Emptying
+    27: "running",  # Spot cleaning
+    28: "docked",   # Returning for dust collection
+    29: "idle",     # Waiting for tasks
+    30: "docked",   # Cleaning washboard base
+    103: "docked",  # Sanitizing
+}
+
+DREAME_PHASE_LABELS = {
+    1: "Cleaning",
+    2: "Standby",
+    3: "Paused",
+    5: "Returning to charge",
+    6: "Charging",
+    7: "Mopping",
+    8: "Mop Drying",
+    9: "Mop Washing",
+    10: "Returning to wash",
+    11: "Mapping",
+    12: "Cleaning",
+    13: "Charging Completed",
+    21: "Cleaning paused",
+    22: "Auto-Emptying",
+    27: "Spot cleaning",
+    28: "Returning for dust collection",
+    30: "Cleaning washboard base",
+    103: "Sanitizing",
 }
 
 SUCTION_LEVELS = {0: "Quiet", 1: "Standard", 2: "Strong", 3: "Turbo"}
 WATER_LEVELS = {1: "Low", 2: "Medium", 3: "High"}
+CLEANING_MODES = {0: "Sweep", 1: "Mop", 2: "Sweep & Mop", 3: "Mop after Sweep"}
 
 
 class DreameAdapter(BaseApplianceAdapter):
@@ -206,23 +256,33 @@ class DreameAdapter(BaseApplianceAdapter):
         miot_list = raw.get("properties") or raw.get("miot") or []
         miot = self.parse_miot_properties(miot_list) if isinstance(miot_list, list) else {}
         status = raw.get("status") or {}
+        model_str = str(raw.get("model") or "Dreame Robot")
+        category = (
+            ApplianceCategory.AIR_TREATMENT
+            if "airp" in model_str.lower()
+            else ApplianceCategory.ROBOT_VACUUM
+        )
 
         state_code = miot.get("state_code", status.get("state_code"))
         if isinstance(state_code, int) and state_code in DREAME_STATE_MAP:
             state = DREAME_STATE_MAP[state_code]
         else:
             state = self.normalize_state(status.get("state") or raw.get("state"))
+        program_phase = DREAME_PHASE_LABELS.get(state_code) if isinstance(state_code, int) else None
 
         suction_raw = miot.get("suction_level", status.get("suction_level", 1))
         water_raw = miot.get("water_level", status.get("water_level", 2))
+        clean_mode_raw = miot.get("cleaning_mode", status.get("cleaning_mode"))
         suction_label = SUCTION_LEVELS.get(suction_raw, str(suction_raw))
         water_label = WATER_LEVELS.get(water_raw, str(water_raw))
+        clean_mode_label = CLEANING_MODES.get(clean_mode_raw, str(clean_mode_raw)) if clean_mode_raw is not None else None
 
         dock = {
             "status": miot.get("dock_state", status.get("dock_state", "idle")),
             "auto_empty": bool(miot.get("auto_empty", status.get("auto_empty", False))),
             "mop_wash": bool(miot.get("mop_wash", status.get("mop_wash", False))),
             "hot_dry": bool(miot.get("hot_dry", status.get("hot_dry", False))),
+            "wash_water_temp": miot.get("wash_water_temp", status.get("wash_water_temp")),
         }
 
         consumables: list[ConsumableItem] = [
@@ -251,6 +311,15 @@ class DreameAdapter(BaseApplianceAdapter):
                 True,
             ),
         ]
+        for opt_k, c_key, c_label in (
+            ("sensor_pct", "sensor", "Capteurs"),
+            ("silver_ion_pct", "silver_ion", "Module ions d'argent"),
+            ("detergent_pct", "detergent", "Détergent"),
+            ("dust_bag_pct", "dust_bag", "Sac à poussière"),
+        ):
+            val = miot.get(opt_k, status.get(opt_k))
+            if val is not None:
+                consumables.append(self.build_consumable(c_key, c_label, int(val), True))
 
         alerts: list[ApplianceAlert] = []
         error_code = miot.get("error_code", status.get("error_code", 0))
@@ -264,6 +333,10 @@ class DreameAdapter(BaseApplianceAdapter):
             )
 
         rooms = raw.get("rooms") or status.get("rooms") or []
+        bat = miot.get("battery", status.get("battery"))
+        clean_time_min = miot.get("cleaning_time_min", status.get("cleaning_time_min"))
+        cleaned_area = miot.get("cleaned_area_m2", status.get("cleaned_area_m2"))
+        child_lock_raw = miot.get("child_lock", status.get("child_lock"))
 
         return ApplianceDevice(
             uid=self.make_uid(native_id),
@@ -272,28 +345,43 @@ class DreameAdapter(BaseApplianceAdapter):
             brand=self.brand_key,
             brand_display=self.display_name,
             adapter=self.brand_key,
-            model=str(raw.get("model") or "Dreame Robot"),
+            model=model_str,
             name=str(raw.get("customName") or raw.get("name") or f"Dreame {native_id}"),
-            category=ApplianceCategory.ROBOT_VACUUM,
+            category=category,
             room=raw.get("room"),
             connection_mode="local" if self._is_local else "cloud_rest",
             online=bool(raw.get("online", True)),
             state=state,
             program_name=suction_label,
+            program_phase=program_phase,
+            elapsed_seconds=int(clean_time_min) * 60 if clean_time_min is not None else None,
             supports_start_pause=True,
             supports_stop=True,
+            child_lock=bool(child_lock_raw) if child_lock_raw is not None else None,
             supported_programs=list(SUCTION_LEVELS.values()),
             supported_options={
+                "suction": list(SUCTION_LEVELS.values()),
                 "suction_level": list(SUCTION_LEVELS.values()),
                 "water_level": list(WATER_LEVELS.values()),
+                "cleaning_mode": list(CLEANING_MODES.values()),
+                "mop_extend": ["on", "off"],
             },
             consumables=consumables,
             alerts=alerts,
             extra={
-                "battery_pct": miot.get("battery", status.get("battery")),
+                "battery": bat,
+                "battery_pct": bat,
+                "cleaned_area_m2": cleaned_area,
                 "rooms": rooms,
+                "suction": suction_label,
                 "suction_level": suction_label,
                 "water_level": water_label,
+                "cleaning_mode": clean_mode_label,
+                "mop_extend": bool(miot.get("mop_extend", status.get("mop_extend", False))),
+                "clean_genius": miot.get("clean_genius", status.get("clean_genius")),
+                "supports_auto_empty": True,
+                "supports_mop_wash": True,
+                "supports_mop_dry": True,
                 "dock": dock,
             },
         )
@@ -314,7 +402,14 @@ class DreameAdapter(BaseApplianceAdapter):
             CMD_DOCK_WASH_MOP: {"siid": 4, "aiid": 1, "in": [{"piid": 1, "value": 2}]},
             CMD_DOCK_DRY_MOP: {"siid": 4, "aiid": 1, "in": [{"piid": 1, "value": 3}]},
         }
-        if command in action_map:
+        if command == CMD_START and (params.get("rooms") or params.get("segments")):
+            segments = params.get("segments") or params.get("rooms") or []
+            payload = {
+                "did": appliance_id,
+                "method": "action",
+                "params": {"siid": 4, "aiid": 1, "in": [{"piid": 10, "value": segments}]},
+            }
+        elif command in action_map:
             payload = {"did": appliance_id, "method": "action", "params": action_map[command]}
         elif command == CMD_SET_PROGRAM:
             segments = params.get("segments") or params.get("rooms") or []
@@ -323,13 +418,48 @@ class DreameAdapter(BaseApplianceAdapter):
                 "method": "action",
                 "params": {"siid": 4, "aiid": 1, "in": [{"piid": 10, "value": segments}]},
             }
+        elif command == CMD_SET_CHILD_LOCK:
+            payload = {
+                "did": appliance_id,
+                "method": "set_properties",
+                "params": [{"siid": 7, "piid": 4, "value": bool(params.get("enabled", True))}],
+            }
         elif command == CMD_SET_OPTION:
-            payload = {"did": appliance_id, "method": "set_properties", "params": params}
+            if "option" in params:
+                opt = str(params["option"])
+                val = params.get("value")
+                rev_suction = {v.lower(): k for k, v in SUCTION_LEVELS.items()}
+                rev_water = {v.lower(): k for k, v in WATER_LEVELS.items()}
+                rev_clean = {v.lower(): k for k, v in CLEANING_MODES.items()}
+                if opt in ("suction", "suction_level"):
+                    prop = {"siid": 4, "piid": 4, "value": rev_suction.get(str(val).lower(), val)}
+                elif opt == "water_level":
+                    prop = {"siid": 4, "piid": 5, "value": rev_water.get(str(val).lower(), val)}
+                elif opt == "cleaning_mode":
+                    prop = {"siid": 4, "piid": 1, "value": rev_clean.get(str(val).lower(), val)}
+                elif opt == "mop_extend":
+                    prop = {"siid": 4, "piid": 46, "value": str(val).lower() in ("on", "true", "1") or val is True}
+                else:
+                    prop = {"option": opt, "value": val}
+                payload = {"did": appliance_id, "method": "set_properties", "params": [prop]}
+            else:
+                payload = {"did": appliance_id, "method": "set_properties", "params": params}
         elif command == CMD_RESET_CONSUMABLE:
+            key = str(params.get("key", "main_brush"))
+            siid_map = {
+                "main_brush": 9,
+                "side_brush": 10,
+                "filter": 11,
+                "sensor": 16,
+                "mop_pad": 18,
+                "silver_ion": 19,
+                "detergent": 20,
+                "dust_bag": 21,
+            }
             payload = {
                 "did": appliance_id,
                 "method": "action",
-                "params": {"siid": 9, "aiid": 1, "in": [params.get("key", "main_brush")]},
+                "params": {"siid": siid_map.get(key, 9), "aiid": 1, "in": [key]},
             }
         else:
             raise AdapterConnectionError(f"Unsupported Dreame command: {command}")

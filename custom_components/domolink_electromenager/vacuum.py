@@ -54,6 +54,9 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
+_SUCTION_KEYS = ("suction", "suction_level", "suction_mode", "suction_speed")
+
+
 class DomoLinkRobotVacuum(DomoLinkElectroEntity, StateVacuumEntity):
     """Vacuum entity for robot vacuum appliances."""
 
@@ -75,9 +78,14 @@ class DomoLinkRobotVacuum(DomoLinkElectroEntity, StateVacuumEntity):
         )
         dev = self.appliance
         if dev is not None:
-            if dev.extra.get("battery") is not None:
+            if (
+                dev.extra.get("battery") is not None
+                or dev.extra.get("battery_pct") is not None
+            ):
                 features |= VacuumEntityFeature.BATTERY
-            if dev.supported_options.get("suction") or dev.extra.get("fan_speeds"):
+            if any(dev.supported_options.get(k) for k in _SUCTION_KEYS) or dev.extra.get(
+                "fan_speeds"
+            ):
                 features |= VacuumEntityFeature.FAN_SPEED
         return features
 
@@ -93,7 +101,11 @@ class DomoLinkRobotVacuum(DomoLinkElectroEntity, StateVacuumEntity):
         dev = self.appliance
         if dev is None:
             return None
-        val = dev.extra.get("battery")
+        val = (
+            dev.extra.get("battery")
+            if dev.extra.get("battery") is not None
+            else dev.extra.get("battery_pct")
+        )
         return int(val) if val is not None else None
 
     @property
@@ -101,18 +113,20 @@ class DomoLinkRobotVacuum(DomoLinkElectroEntity, StateVacuumEntity):
         dev = self.appliance
         if dev is None:
             return None
-        return dev.extra.get("suction") or dev.extra.get("fan_speed")
+        for k in _SUCTION_KEYS:
+            if dev.extra.get(k) is not None:
+                return str(dev.extra[k])
+        return dev.extra.get("fan_speed")
 
     @property
     def fan_speed_list(self) -> list[str]:
         dev = self.appliance
         if dev is None:
             return []
-        return list(
-            dev.supported_options.get("suction")
-            or dev.extra.get("fan_speeds")
-            or []
-        )
+        for k in _SUCTION_KEYS:
+            if dev.supported_options.get(k):
+                return list(dev.supported_options[k])
+        return list(dev.extra.get("fan_speeds") or [])
 
     async def async_start(self) -> None:
         await self.coordinator.async_execute_command(self._appliance_uid, CMD_START)
@@ -129,8 +143,15 @@ class DomoLinkRobotVacuum(DomoLinkElectroEntity, StateVacuumEntity):
         )
 
     async def async_set_fan_speed(self, fan_speed: str, **kwargs: Any) -> None:
+        dev = self.appliance
+        opt_key = "suction"
+        if dev is not None:
+            for k in _SUCTION_KEYS:
+                if dev.supported_options.get(k):
+                    opt_key = k
+                    break
         await self.coordinator.async_execute_command(
             self._appliance_uid,
             CMD_SET_OPTION,
-            {"option": "suction", "value": fan_speed},
+            {"option": opt_key, "value": fan_speed},
         )

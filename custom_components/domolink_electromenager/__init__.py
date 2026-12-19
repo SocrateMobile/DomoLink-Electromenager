@@ -133,8 +133,9 @@ async def ws_get_dashboard(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/command",
-        vol.Required("entry_id"): str,
-        vol.Required("appliance_id"): str,
+        vol.Optional("entry_id"): str,
+        vol.Optional("appliance_id"): str,
+        vol.Optional("uid"): str,
         vol.Required("command"): str,
         vol.Optional("params"): dict,
     }
@@ -148,18 +149,28 @@ async def ws_command(
     """Execute a normalized command on an appliance through its coordinator."""
     domain_data = _get_domain_data(hass)
     registry: ApplianceRegistry = domain_data["registry"]
-    coord = registry.get_coordinator(msg["entry_id"])
+
+    entry_id = msg.get("entry_id")
+    appliance_id = msg.get("appliance_id") or msg.get("uid") or ""
+    coord = registry.get_coordinator(entry_id) if entry_id else None
+
+    if coord is None and appliance_id:
+        for candidate in registry._coordinators.values():
+            if candidate.data and appliance_id in candidate.data:
+                coord = candidate
+                break
+
     if coord is None:
         connection.send_error(
             msg["id"],
             "not_found",
-            f"No coordinator found for entry_id={msg['entry_id']}",
+            f"No coordinator found for entry_id={entry_id} appliance_id={appliance_id}",
         )
         return
 
     try:
         await coord.async_execute_command(
-            msg["appliance_id"],
+            appliance_id,
             msg["command"],
             msg.get("params"),
         )

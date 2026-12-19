@@ -10,7 +10,10 @@ from ..const import (
     CMD_PAUSE,
     CMD_POWER_OFF,
     CMD_POWER_ON,
+    CMD_RESET_CONSUMABLE,
+    CMD_SET_CHILD_LOCK,
     CMD_SET_DELAY_START,
+    CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_SET_TEMPERATURE,
     CMD_START,
@@ -19,7 +22,7 @@ from ..const import (
     CONF_TOKEN,
     CONF_USERNAME,
 )
-from ..models import ApplianceCategory, ApplianceDevice, ConsumableItem
+from ..models import ApplianceAlert, ApplianceCategory, ApplianceDevice, ConsumableItem
 from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 
 CONNECTLIFE_API_BASE = "https://api.connectlife.io"
@@ -187,8 +190,39 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
             consumables.append(
                 self.build_consumable("autodose_detergent", "AutoDose Détergent", int(autodose))
             )
+        for s_key, c_key, c_label in (
+            ("WasherAutodoseDetergent", "washer_detergent", "AutoDose Lessive"),
+            ("WasherAutodoseSoftener", "washer_softener", "AutoDose Adoucissant"),
+            ("CharcoalFilterLife", "charcoal_filter", "Filtre charbon"),
+            ("WaterFilterLife", "water_filter", "Filtre à eau"),
+        ):
+            if status.get(s_key) is not None:
+                consumables.append(self.build_consumable(c_key, c_label, int(status[s_key]), resettable=True))
+
+        alerts: list[ApplianceAlert] = []
+        if status.get("DoorAlarm"):
+            alerts.append(self.build_alert("door_alarm", "warning", "Alarme porte ouverte"))
+        if status.get("HighTempAlarm"):
+            alerts.append(self.build_alert("high_temp_alarm", "critical", "Alarme température élevée"))
+        if status.get("RinseAidLevel") in (0, "0", "LOW"):
+            alerts.append(self.build_alert("rinse_aid_low", "warning", "Liquide de rinçage bas"))
+        if status.get("SaltLevel") in (0, "0", "LOW"):
+            alerts.append(self.build_alert("salt_low", "warning", "Sel régénérant bas"))
 
         zones = self.extract_wine_cooler_zones(status)
+        if not zones:
+            for z_label, cur_k, tgt_k in (
+                ("Réfrigérateur", "FridgeTemp", "FridgeTargetTemp"),
+                ("Congélateur", "FreezerTemp", "FreezerTargetTemp"),
+                ("Zone convertible", "MyFreshChoiceTemp", "ConvertTemp"),
+            ):
+                if status.get(cur_k) is not None or status.get(tgt_k) is not None:
+                    zones.append({
+                        "name": z_label,
+                        "current_temp": float(status[cur_k]) if status.get(cur_k) is not None else None,
+                        "target_temp": float(status[tgt_k]) if status.get(tgt_k) is not None else None,
+                    })
+
         smart_delay = status.get("DryerSmartDelay")
         delay_seconds = (
             int(smart_delay) * 60
@@ -200,15 +234,36 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
             )
         )
 
+        pm25 = status.get("PM25")
+        humidity = status.get("CurrentHumidity")
+        core_temp = status.get("MeatProbeCurrent")
+        core_target = status.get("MeatProbeTarget")
         extra: dict[str, Any] = {
             "flat_peak": status.get("FlatPeak"),
             "grid_relief": status.get("GridRelief"),
             "dryer_smart_delay": smart_delay,
+            "pm25": pm25,
+            "humidity": humidity,
+            "core_temp": float(core_temp) if core_temp is not None else None,
+            "core_target_temp": float(core_target) if core_target is not None else None,
+            "speed_pct": status.get("FanSpeed"),
             "properties": status,
         }
         if zones:
             extra["zones"] = zones
             category = ApplianceCategory.REFRIGERATION
+
+        supported_options: dict[str, list[str]] = {}
+        if category == ApplianceCategory.REFRIGERATION:
+            supported_options["holiday"] = ["true", "false"]
+            supported_options["super_cool"] = ["true", "false"]
+            supported_options["super_freeze"] = ["true", "false"]
+        elif category == ApplianceCategory.LAUNDRY:
+            supported_options["steam_mode"] = ["true", "false"]
+            supported_options["anti_crease"] = ["true", "false"]
+        elif category == ApplianceCategory.DISHWASHER:
+            supported_options["auto_door_open"] = ["true", "false"]
+            supported_options["speed_wash"] = ["true", "false"]
 
         rem_min = status.get("RemainingTime")
         target_temp = status.get("TargetTemperature") or (zones[0]["target_temp"] if zones else None)
@@ -227,18 +282,26 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
             connection_mode="cloud_rest",
             online=online,
             state=state,
-            program_name=str(status.get("SelectedProgram")) if status.get("SelectedProgram") else None,
+            program_name=str(status.get("SelectedProgram") or status.get("Mode") or "") or None,
             remaining_seconds=int(rem_min) * 60 if rem_min is not None else None,
             delay_start_seconds=delay_seconds,
             target_temp=float(target_temp) if target_temp is not None else None,
             current_temp=float(current_temp) if current_temp is not None else None,
+            spin_speed=f"{status['SpinSpeed']} rpm" if status.get("SpinSpeed") else None,
+            dryness_level=str(status["DryLevel"]) if status.get("DryLevel") is not None else None,
             supports_power=True,
             is_on=bool(status.get("Power", 1)),
             supports_start_pause=True,
             supports_stop=True,
             supports_delay_start=True,
+            remote_start_ready=bool(status["RemoteControl"]) if "RemoteControl" in status else None,
+            child_lock=bool(status["ChildLock"]) if "ChildLock" in status else None,
             door_open=bool(status["DoorOpen"]) if "DoorOpen" in status else None,
+            supported_options=supported_options,
+            energy_kwh_cycle=float(status["EnergyConsumption"]) if status.get("EnergyConsumption") is not None else None,
+            water_l_cycle=float(status["WaterConsumption"]) if status.get("WaterConsumption") is not None else None,
             consumables=consumables,
+            alerts=alerts,
             extra=extra,
         )
 
@@ -264,7 +327,27 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
         elif command == CMD_SET_TEMPERATURE:
             props = {"TargetTemperature": params.get("temperature")}
         elif command == CMD_SET_DELAY_START:
-            props = {"DryerSmartDelay": int(params.get("seconds", 0)) // 60}
+            mins = int(params["seconds"]) // 60 if "seconds" in params else int(params.get("minutes", 0))
+            props = {"DryerSmartDelay": mins}
+        elif command == CMD_SET_CHILD_LOCK:
+            props = {"ChildLock": 1 if params.get("enabled", True) else 0}
+        elif command == CMD_RESET_CONSUMABLE:
+            props = {f"Reset_{params.get('key', 'filter')}": 1}
+        elif command == CMD_SET_OPTION:
+            opt = str(params.get("option", ""))
+            val = params.get("value")
+            is_true = 1 if (str(val).lower() in ("true", "1", "on") or val is True) else 0
+            opt_map = {
+                "holiday": ("HolidayMode", is_true),
+                "super_cool": ("SuperCool", is_true),
+                "super_freeze": ("SuperFreeze", is_true),
+                "steam_mode": ("SteamMode", is_true),
+                "anti_crease": ("AntiCrease", is_true),
+                "auto_door_open": ("AutoDoorOpen", is_true),
+                "speed_wash": ("SpeedWash", is_true),
+            }
+            k, v = opt_map.get(opt, (opt, val))
+            props = {k: v}
         else:
             raise ValueError(f"Unsupported ConnectLife command: {command}")
 

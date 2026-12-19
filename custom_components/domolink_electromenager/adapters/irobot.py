@@ -9,9 +9,13 @@ from typing import Any
 import aiohttp
 
 from ..const import (
+    CMD_DOCK_DRY_MOP,
     CMD_DOCK_EMPTY,
     CMD_DOCK_RETURN,
+    CMD_DOCK_WASH_MOP,
     CMD_PAUSE,
+    CMD_RESET_CONSUMABLE,
+    CMD_SET_CHILD_LOCK,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_START,
@@ -57,6 +61,7 @@ class IRobotAdapter(BaseApplianceAdapter):
         )
         region = str(config.get(CONF_REGION) or "eu-west-1")
         self._aws_iot_base = f"https://unauth.{region}.iot.irobotapi.com/v2"
+        self._pmap_ids: dict[str, str] = {}
 
     @property
     def _is_local(self) -> bool:
@@ -191,6 +196,8 @@ class IRobotAdapter(BaseApplianceAdapter):
             "pause": "paused",
             "stuck": "error",
             "evac": "running",
+            "wash": "docked",
+            "dry": "docked",
         }
         state = phase_map.get(phase, self.normalize_state(phase))
 
@@ -209,6 +216,24 @@ class IRobotAdapter(BaseApplianceAdapter):
         if bin_full:
             alerts.append(
                 self.build_alert("bin_full", "warning", "Bac à poussière plein")
+            )
+        err_code = mission.get("error")
+        if err_code and int(err_code) != 0:
+            err_labels = {
+                2: "Brosses bloquées",
+                6: "Capteur de vide sale",
+                8: "Bac à poussière absent",
+                9: "Pare-chocs coincé",
+                15: "Batterie faible",
+                18: "Impossible de retourner à la base",
+                36: "Réservoir d'eau vide",
+            }
+            alerts.append(
+                self.build_alert(
+                    f"irobot_err_{err_code}",
+                    "warning",
+                    err_labels.get(int(err_code), f"Erreur iRobot (code {err_code})"),
+                )
             )
 
         maint = reported.get("maint") or {}
@@ -238,9 +263,23 @@ class IRobotAdapter(BaseApplianceAdapter):
                 True,
             ),
         ]
+        if "mop_pad" in maint:
+            consumables.append(
+                self.build_consumable("mop_pad", "Serpillière", int(maint["mop_pad"]), True)
+            )
 
         pmap = reported.get("pmap") or raw.get("pmap") or {}
+        if pmap.get("pmap_id"):
+            self._pmap_ids[native_id] = str(pmap["pmap_id"])
         rooms = pmap.get("regions") or raw.get("rooms") or []
+
+        mssn_m = mission.get("mssnM")
+        sqft = mission.get("sqft")
+        cleaned_area_m2 = round(float(sqft) * 0.092903, 1) if isinstance(sqft, (int, float)) else None
+        bat = reported.get("batPct")
+        suction_val = "performance" if reported.get("carpetBoost") else ("eco" if reported.get("vacHigh") is False else "auto")
+        child_lock_raw = reported.get("childLock")
+        two_pass = reported.get("twoPass")
 
         return ApplianceDevice(
             uid=self.make_uid(native_id),
@@ -257,22 +296,37 @@ class IRobotAdapter(BaseApplianceAdapter):
             online=bool(raw.get("online", True)),
             state=state,
             program_name="Carpet Boost" if reported.get("carpetBoost") else "Normal",
+            program_phase=phase,
+            elapsed_seconds=int(mssn_m) * 60 if mssn_m is not None else None,
             supports_start_pause=True,
             supports_stop=True,
+            child_lock=bool(child_lock_raw) if child_lock_raw is not None else None,
             supported_programs=["Clean All", "Room Clean", "Spot"],
             supported_options={
+                "suction": ["eco", "auto", "performance"],
                 "carpetBoost": ["auto", "eco", "performance"],
+                "cleaningPasses": ["1", "2"],
                 "padWetness": ["eco", "standard", "ultra"],
+                "smartScrub": ["on", "off"],
                 "binFullBehavior": ["pause", "continue"],
+                "edgeClean": ["on", "off"],
             },
             consumables=consumables,
             alerts=alerts,
             extra={
-                "battery_pct": reported.get("batPct"),
+                "battery": bat,
+                "battery_pct": bat,
+                "cleaned_area_m2": cleaned_area_m2,
+                "suction": suction_val,
                 "pmap_id": pmap.get("pmap_id"),
                 "rooms": rooms,
                 "carpetBoost": reported.get("carpetBoost"),
                 "padWetness": reported.get("padWetness"),
+                "smartScrub": reported.get("smartScrub"),
+                "cleaningPasses": "2" if two_pass else "1",
+                "supports_auto_empty": bool(dock_info.get("known", True)),
+                "supports_mop_wash": bool(dock_info.get("autowash", False) or "mop_pad" in maint),
+                "supports_mop_dry": bool(dock_info.get("autowash", False) or "mop_pad" in maint),
                 "dock": {
                     "evac_dock": dock_info.get("known", True),
                     "evac_bag_missing": evac_bag_missing,
@@ -294,22 +348,57 @@ class IRobotAdapter(BaseApplianceAdapter):
             CMD_STOP: {"command": "stop"},
             CMD_DOCK_RETURN: {"command": "dock"},
             CMD_DOCK_EMPTY: {"command": "evac"},
+            CMD_DOCK_WASH_MOP: {"command": "wash_mop"},
+            CMD_DOCK_DRY_MOP: {"command": "dry_mop"},
         }
-        if command in cmd_map:
-            payload: dict[str, Any] = cmd_map[command]
+        if command == CMD_START and (params.get("regions") or params.get("rooms")):
+            raw_regions = params.get("regions") or params.get("rooms") or []
+            regions = [
+                r if isinstance(r, dict) else {"region_id": str(r), "type": "rid"}
+                for r in raw_regions
+            ]
+            payload: dict[str, Any] = {
+                "command": "start",
+                "pmap_id": params.get("pmap_id") or self._pmap_ids.get(appliance_id),
+                "regions": regions,
+            }
+        elif command in cmd_map:
+            payload = cmd_map[command]
         elif command == CMD_SET_PROGRAM:
             payload = {
                 "command": "start",
-                "pmap_id": params.get("pmap_id"),
+                "pmap_id": params.get("pmap_id") or self._pmap_ids.get(appliance_id),
                 "regions": params.get("regions") or params.get("rooms") or [],
             }
+        elif command == CMD_SET_CHILD_LOCK:
+            payload = {"state": {"childLock": bool(params.get("enabled", True))}}
+        elif command == CMD_RESET_CONSUMABLE:
+            payload = {"command": "reset_maint", "part": params.get("key", "main_brush")}
         elif command == CMD_SET_OPTION:
-            payload = {"state": params}
+            if "option" in params:
+                opt = str(params["option"])
+                val = params.get("value")
+                is_on = str(val).lower() in ("on", "true", "1") or val is True
+                if opt in ("suction", "carpetBoost"):
+                    state_patch: dict[str, Any] = {"carpetBoost": val == "performance" or val == "auto"}
+                    if val == "eco":
+                        state_patch["vacHigh"] = False
+                elif opt == "cleaningPasses":
+                    state_patch = {"twoPass": str(val) == "2", "noAutoPasses": True}
+                elif opt == "edgeClean":
+                    state_patch = {"openOnly": is_on}
+                elif opt == "smartScrub":
+                    state_patch = {"smartScrub": is_on}
+                else:
+                    state_patch = {opt: val}
+                payload = {"state": state_patch}
+            else:
+                payload = {"state": params}
         else:
             raise AdapterConnectionError(f"Unsupported iRobot command: {command}")
 
         if self._is_local:
-            topic = "delta" if command == CMD_SET_OPTION else "cmd"
+            topic = "delta" if command in (CMD_SET_OPTION, CMD_SET_CHILD_LOCK) else "cmd"
             await self._local_mqtt_send(topic, payload)
             return
 

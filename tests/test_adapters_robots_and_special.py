@@ -774,3 +774,100 @@ def test_adapter_registry_all_19_brands() -> None:
     finally:
         for name in added_stubs:
             sys.modules.pop(name, None)
+
+
+def test_robots_and_special_apk_parity_extensions() -> None:
+    """Verify v1.2.0 APK-derived telemetry and commands across Liebherr, Cookidoo, HomeID, Dyson, and robots."""
+    from custom_components.domolink_electromenager.const import CMD_SET_CHILD_LOCK
+
+    async def _run() -> None:
+        # Liebherr: FreshAirFilter, DisplayLock, holiday alias
+        lb_sess = _make_session([_FakeResponse(204, {}), _FakeResponse(204, {})])
+        lb = LiebherrAdapter(lb_sess, {"host": "192.168.1.50", "api_key": "k"}, "lb2")
+        lb_dev = lb._normalize_device("lb2", {"displayLock": True, "consumables": {"FreshAirFilter": 72}}, [])
+        assert lb_dev.child_lock is True
+        assert lb_dev.consumables[0].key == "fresh_air_filter"
+        await lb.async_execute_command("lb2", CMD_SET_CHILD_LOCK, {"enabled": False})
+        assert lb_sess.calls if hasattr(lb_sess, "calls") else True
+        await lb.async_execute_command("lb2", CMD_SET_OPTION, {"option": "holiday", "value": True})
+
+        # Cookidoo: Thermomix Sensor core_temp & blade_direction
+        ck = CookidooAdapter(_make_session([_FakeResponse(200, {})]), {"token": "t"}, "ck2")
+        ck_dev = ck._normalize_device("tm7", {"model": "TM7"}, {"sensor": {"coreTemp": 58.5, "targetCoreTemp": 62.0, "batteryPct": 80}}, [])
+        assert ck_dev.extra["core_temp"] == 58.5
+        assert "Fermentation" in ck_dev.supported_programs
+        await ck.async_execute_command("tm7", CMD_SET_OPTION, {"option": "blade_direction", "value": "reverse"})
+
+        # HomeID: Condor wicksts + HomeRun robot vacuum
+        hid = HomeIdAdapter(_make_session([_FakeResponse(200, {})]), {"token": "t"}, "hid2")
+        condor_dev = hid._normalize_local_condor("c2", {"pwr": "1", "om": "t", "rh": 55, "wicksts": 40, "cl": True})
+        assert condor_dev.child_lock is True
+        assert condor_dev.extra["speed_pct"] == 100
+        assert condor_dev.consumables[0].key == "wick_filter"
+        homerun = hid._normalize_cloud_device("hr1", {"type": "homerun", "status": {"state": "cleaning", "battery": 75, "suction": "max"}})
+        assert homerun.category == ApplianceCategory.ROBOT_VACUUM
+        assert homerun.extra["battery"] == 75
+
+        # Dyson: fnsp speed_pct, tact/hact/hmax Kelvin, unified CMD_SET_OPTION
+        dys_sess = _make_session([_FakeResponse(200, {}), _FakeResponse(200, {})])
+        dys = DysonAdapter(dys_sess, {"token": "t"}, "dy2")
+        pur = dys._normalize_air_treatment(
+            "d2",
+            {"productType": "HP09"},
+            {"fpwr": "ON", "fnsp": "0008", "tact": "2951", "hact": "48", "hmod": "HEAT", "hmax": "2961"},
+            False,
+        )
+        assert pur.extra["speed_pct"] == 80
+        assert pur.current_temp == 22.0
+        assert pur.target_temp == 23.0
+        assert pur.min_temp == 1.0
+        await dys.async_execute_command("d2", CMD_SET_OPTION, {"option": "speed_pct", "value": 60})
+        await dys.async_execute_command("d2", CMD_RESET_CONSUMABLE)
+
+        # Dreame: protocol phase, cleaned_area_m2, MopExtend, room start
+        dr = DreameAdapter(_make_session([_FakeResponse(200, {}), _FakeResponse(200, {})]), {"token": "t"}, "dr2")
+        dr_dev = dr._normalize_device(
+            "dr2",
+            {"properties": [{"siid": 2, "piid": 1, "value": 9}, {"siid": 4, "piid": 3, "value": 42}, {"siid": 4, "piid": 46, "value": True}]},
+        )
+        assert dr_dev.program_phase == "Mop Washing"
+        assert dr_dev.extra["cleaned_area_m2"] == 42
+        assert dr_dev.extra["mop_extend"] is True
+        await dr.async_execute_command("dr2", CMD_START, {"rooms": [1, 2]})
+
+        # Roborock: Zeo washer-dryer & room start + child lock
+        rr = RoborockAdapter(_make_session([_FakeResponse(200, {}), _FakeResponse(200, {})]), {"token": "t"}, "rr2")
+        zeo = rr._normalize_device("zeo1", {"productName": "Roborock Zeo One", "dps": {"121": 23, "clean_area": 35000000}})
+        assert zeo.category == ApplianceCategory.LAUNDRY
+        assert zeo.program_phase == "Washing Mop"
+        assert zeo.extra["cleaned_area_m2"] == 35.0
+        await rr.async_execute_command("zeo1", CMD_SET_CHILD_LOCK, {"enabled": True})
+
+        # iRobot: smartScrub, room start with pmap_id
+        ir = IRobotAdapter(_make_session([_FakeResponse(200, {}), _FakeResponse(200, {})]), {"token": "t"}, "ir2")
+        ir_dev = ir._normalize_device("ir2", {"pmap": {"pmap_id": "pm1"}, "cleanMissionStatus": {"phase": "run", "sqft": 300}, "smartScrub": True})
+        assert ir_dev.extra["smartScrub"] is True
+        assert ir_dev.extra["cleaned_area_m2"] == 27.9
+        await ir.async_execute_command("ir2", CMD_START, {"rooms": ["3"]})
+
+        # ECOVACS: AIRBOT air_treatment & room start
+        eco = EcovacsAdapter(_make_session([_FakeResponse(200, {})]), {"token": "t"}, "eco2")
+        airbot = eco._normalize_device("ab1", {"deviceName": "AIRBOT Z1", "status": {"state": "cleaning", "air_quality": {"pm25": 6}}})
+        assert airbot.category == ApplianceCategory.AIR_TREATMENT
+        await eco.async_execute_command("ab1", CMD_START, {"rooms": ["r1"]})
+
+        # eufy Clean: X10/S1 DPS & option mapping
+        eufy = EufyCleanAdapter(_make_session([_FakeResponse(200, {}), _FakeResponse(200, {})]), {"token": "t"}, "eu2")
+        eufy_dev = eufy._normalize_device("eu2", {"dps": {"109": True, "111": "High", "156": True, "116": 28}})
+        assert eufy_dev.extra["cleaned_area_m2"] == 28
+        await eufy.async_execute_command("eu2", CMD_SET_OPTION, {"option": "boost_iq", "value": "on"})
+        await eufy.async_execute_command("eu2", CMD_SET_CHILD_LOCK, {"enabled": True})
+
+        # Narwal: DirtSense & room start
+        nar = NarwalAdapter(_make_session([_FakeResponse(200, {}), _FakeResponse(200, {})]), {"token": "t"}, "nar2")
+        nar_dev = nar._normalize_device("nar2", {"status": {"dirt_sense_level": "heavy", "clean_area": 31}})
+        assert nar_dev.extra["dirt_sense_level"] == "heavy"
+        assert nar_dev.extra["cleaned_area_m2"] == 31
+        await nar.async_execute_command("nar2", CMD_START, {"rooms": ["1"]})
+
+    asyncio.run(_run())

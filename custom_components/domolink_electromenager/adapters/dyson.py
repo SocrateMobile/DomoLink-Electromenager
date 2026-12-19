@@ -10,9 +10,11 @@ import aiohttp
 
 from ..const import (
     CMD_DOCK_RETURN,
+    CMD_DOCK_WASH_MOP,
     CMD_PAUSE,
     CMD_POWER_OFF,
     CMD_POWER_ON,
+    CMD_RESET_CONSUMABLE,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_SET_TEMPERATURE,
@@ -225,6 +227,15 @@ class DysonAdapter(BaseApplianceAdapter):
         local: bool,
     ) -> ApplianceDevice:
         env = raw.get("environmental-data") or raw.get("airQuality") or status
+        tact_raw = env.get("tact")
+        current_temp = env.get("temp_c")
+        if current_temp is None and tact_raw is not None and str(tact_raw).isdigit():
+            current_temp = round(int(tact_raw) / 10.0 - 273.15, 1)
+        hact_raw = env.get("hact")
+        humidity = env.get("humidity")
+        if humidity is None and hact_raw is not None and str(hact_raw).isdigit():
+            humidity = int(hact_raw)
+
         air_quality = {
             "aqi": env.get("aqi", env.get("p25r")),
             "pm25": env.get("pm25", env.get("p25r")),
@@ -233,6 +244,7 @@ class DysonAdapter(BaseApplianceAdapter):
             "no2": env.get("no2", env.get("noxl")),
             "hcho": env.get("hcho", env.get("hchr")),
             "co2": env.get("co2", env.get("co2r")),
+            "humidity": humidity,
         }
 
         consumables: list[ConsumableItem] = []
@@ -246,6 +258,14 @@ class DysonAdapter(BaseApplianceAdapter):
             consumables.append(
                 self.build_consumable("carbon_filter", "Filtre charbon actif", pct, True)
             )
+        if "cdrr" in status and str(status["cdrr"]).isdigit():
+            consumables.append(
+                self.build_consumable("deep_clean", "Détartrage humidificateur", int(status["cdrr"]), True)
+            )
+
+        alerts: list[ApplianceAlert] = []
+        if status.get("wtke") in ("ON", True) or status.get("wath") in ("ON", True):
+            alerts.append(self.build_alert("water_tank_empty", "warning", "Réservoir d'eau vide"))
 
         is_on = bool(
             status.get("fpwr") in ("ON", True, 1)
@@ -253,7 +273,31 @@ class DysonAdapter(BaseApplianceAdapter):
         )
         oscillation = bool(status.get("oson") in ("ON", True) or status.get("oscillation"))
         night_mode = bool(status.get("nmod") in ("ON", True) or status.get("night_mode"))
-        auto_mode = bool(status.get("auto") in ("ON", True) or status.get("auto_mode"))
+        auto_mode = bool(status.get("auto") in ("ON", True) or status.get("fmod") == "AUTO" or status.get("auto_mode"))
+
+        fnsp = status.get("fnsp")
+        speed_pct = int(fnsp) * 10 if fnsp is not None and str(fnsp).isdigit() else None
+        hmax_raw = status.get("hmax")
+        target_temp = status.get("target_temp")
+        if target_temp is None and hmax_raw is not None and str(hmax_raw).isdigit():
+            target_temp = round(int(hmax_raw) / 10.0 - 273.15, 1)
+        has_heat = "hmod" in status or "hmax" in status or "hp" in str(raw.get("productType") or "").lower()
+
+        supported_options: dict[str, list[str]] = {
+            "oscillation": ["on", "off"],
+            "oscillation_angle": ["45", "90", "180", "350"],
+            "airflow_direction": ["front", "diffused"],
+            "night_mode": ["on", "off"],
+            "auto_mode": ["on", "off"],
+            "continuous_monitoring": ["on", "off"],
+        }
+        if has_heat:
+            supported_options["heating_mode"] = ["on", "off"]
+        if "humd" in status or "hume" in status:
+            supported_options["target_humidity"] = ["30", "40", "50", "60", "70"]
+
+        sltm = status.get("sltm")
+        delay_s = int(sltm) * 60 if sltm is not None and str(sltm).isdigit() else None
 
         return ApplianceDevice(
             uid=self.make_uid(native_id),
@@ -270,22 +314,26 @@ class DysonAdapter(BaseApplianceAdapter):
             online=bool(raw.get("online", True)),
             state="running" if is_on else "idle",
             program_name="Auto" if auto_mode else ("Night" if night_mode else "Manual"),
-            current_temp=env.get("temp_c"),
-            target_temp=status.get("target_temp"),
+            delay_start_seconds=delay_s,
+            current_temp=current_temp,
+            target_temp=target_temp,
+            min_temp=1.0 if has_heat else None,
+            max_temp=37.0 if has_heat else None,
             supports_power=True,
             is_on=is_on,
             supported_programs=["auto", "night", "manual"],
-            supported_options={
-                "oscillation": ["on", "off"],
-                "night_mode": ["on", "off"],
-                "auto_mode": ["on", "off"],
-            },
+            supported_options=supported_options,
             consumables=consumables,
+            alerts=alerts,
             extra={
                 "air_quality": air_quality,
+                "pm25": air_quality["pm25"],
+                "humidity": humidity,
+                "speed_pct": speed_pct,
                 "oscillation": oscillation,
                 "night_mode": night_mode,
                 "auto_mode": auto_mode,
+                "heating_mode": status.get("hmod") == "HEAT",
             },
         )
 
@@ -297,6 +345,8 @@ class DysonAdapter(BaseApplianceAdapter):
         local: bool,
     ) -> ApplianceDevice:
         state = self.normalize_state(status.get("state") or raw.get("state"))
+        bat = status.get("batteryChargeLevel", status.get("battery"))
+        suction = str(status.get("powerMode") or "Auto")
         return ApplianceDevice(
             uid=self.make_uid(native_id),
             entry_id=self.entry_id,
@@ -311,12 +361,15 @@ class DysonAdapter(BaseApplianceAdapter):
             connection_mode="local" if local else "cloud_mqtt",
             online=bool(raw.get("online", True)),
             state=state,
-            program_name=str(status.get("powerMode") or "Auto"),
+            program_name=suction,
             supports_start_pause=True,
             supports_stop=True,
             supported_programs=["Auto", "Max", "Quick", "Quiet"],
+            supported_options={"suction": ["Quiet", "Quick", "Auto", "Max"]},
             extra={
-                "battery_pct": status.get("batteryChargeLevel", status.get("battery")),
+                "battery": bat,
+                "battery_pct": bat,
+                "suction": suction,
                 "rooms": raw.get("zones", []),
             },
         )
@@ -337,6 +390,7 @@ class DysonAdapter(BaseApplianceAdapter):
             alerts.append(
                 self.build_alert("clean_tank_empty", "warning", "Réservoir d'eau propre vide")
             )
+        bat = status.get("battery")
         return ApplianceDevice(
             uid=self.make_uid(native_id),
             entry_id=self.entry_id,
@@ -363,8 +417,11 @@ class DysonAdapter(BaseApplianceAdapter):
                 )
             ],
             extra={
-                "battery_pct": status.get("battery"),
+                "battery": bat,
+                "battery_pct": bat,
                 "hydration_level": status.get("hydrationLevel"),
+                "supports_mop_wash": True,
+                "supports_auto_empty": False,
             },
         )
 
@@ -379,21 +436,51 @@ class DysonAdapter(BaseApplianceAdapter):
             payload = {"msg": "STATE-SET", "data": {"fpwr": "ON"}}
         elif command == CMD_POWER_OFF:
             payload = {"msg": "STATE-SET", "data": {"fpwr": "OFF"}}
+        elif command == CMD_RESET_CONSUMABLE:
+            payload = {"msg": "STATE-SET", "data": {"rstf": "RSTF"}}
         elif command == CMD_SET_OPTION:
             data: dict[str, Any] = {}
-            if "oscillation" in params:
-                data["oson"] = "ON" if params["oscillation"] else "OFF"
-            if "night_mode" in params:
-                data["nmod"] = "ON" if params["night_mode"] else "OFF"
-            if "auto_mode" in params:
-                data["auto"] = "ON" if params["auto_mode"] else "OFF"
+            if "option" in params:
+                opt = str(params["option"])
+                val = params.get("value")
+                on_off = "ON" if (str(val).lower() in ("on", "true", "1") or val is True) else "OFF"
+                if opt == "speed_pct":
+                    step = max(1, min(10, round(int(val) / 10)))
+                    data["fnsp"] = f"{step:04d}"
+                elif opt == "oscillation":
+                    data["oson"] = on_off
+                elif opt == "oscillation_angle":
+                    data["ancp"] = f"{int(val):04d}"
+                elif opt == "airflow_direction":
+                    data["fdir"] = "ON" if str(val).lower() == "front" else "OFF"
+                elif opt == "night_mode":
+                    data["nmod"] = on_off
+                elif opt == "auto_mode":
+                    data["auto"] = on_off
+                elif opt == "continuous_monitoring":
+                    data["rhtm"] = on_off
+                elif opt == "heating_mode":
+                    data["hmod"] = "HEAT" if on_off == "ON" else "OFF"
+                elif opt == "target_humidity":
+                    data["humd"] = f"{int(val):04d}"
+                elif opt == "suction":
+                    data["powerMode"] = str(val)
+                else:
+                    data[opt] = val
+            else:
+                if "oscillation" in params:
+                    data["oson"] = "ON" if params["oscillation"] else "OFF"
+                if "night_mode" in params:
+                    data["nmod"] = "ON" if params["night_mode"] else "OFF"
+                if "auto_mode" in params:
+                    data["auto"] = "ON" if params["auto_mode"] else "OFF"
             payload = {"msg": "STATE-SET", "data": data or params}
         elif command == CMD_SET_TEMPERATURE:
             payload = {
                 "msg": "STATE-SET",
                 "data": {"hmax": str(int((params.get("temperature", 20) + 273.15) * 10))},
             }
-        elif command in (CMD_START, CMD_PAUSE, CMD_STOP, CMD_DOCK_RETURN, CMD_SET_PROGRAM):
+        elif command in (CMD_START, CMD_PAUSE, CMD_STOP, CMD_DOCK_RETURN, CMD_DOCK_WASH_MOP, CMD_SET_PROGRAM):
             payload = {"msg": "STATE-SET", "data": {"command": command, **params}}
         else:
             raise AdapterConnectionError(f"Unsupported Dyson command: {command}")

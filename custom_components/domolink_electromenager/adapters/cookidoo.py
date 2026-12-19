@@ -17,7 +17,7 @@ from ..const import (
     CONF_TOKEN,
     CONF_USERNAME,
 )
-from ..models import ApplianceCategory, ApplianceDevice
+from ..models import ApplianceAlert, ApplianceCategory, ApplianceDevice
 from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 
 VORWERK_AUTH_URL = "https://tmmobile.vorwerk-digital.com/ciam/auth/token"
@@ -184,6 +184,21 @@ class CookidooAdapter(BaseApplianceAdapter):
         speed = cc.get("speed")
         recipe_name = cc.get("recipeName") or cc.get("recipe")
 
+        sensor_blk = cc.get("sensor") or raw.get("sensor") or {}
+        core_temp = sensor_blk.get("coreTemp") if isinstance(sensor_blk, dict) else None
+        core_target = sensor_blk.get("targetCoreTemp") if isinstance(sensor_blk, dict) else None
+        probe_battery = sensor_blk.get("batteryPct") if isinstance(sensor_blk, dict) else None
+
+        alerts: list[ApplianceAlert] = []
+        if cc.get("lidUnlocked"):
+            alerts.append(self.build_alert("lid_unlocked", "warning", "Couvercle non verrouillé"))
+        if cc.get("overheat"):
+            alerts.append(self.build_alert("overheat", "critical", "Surchauffe détectée"))
+        if cc.get("motorOverload"):
+            alerts.append(self.build_alert("motor_overload", "critical", "Surcharge moteur"))
+        if probe_battery is not None and int(probe_battery) <= 15:
+            alerts.append(self.build_alert("sensor_low_battery", "warning", "Batterie Thermomix Sensor faible"))
+
         progress_pct: int | None = None
         if isinstance(step, int) and isinstance(total_steps, int) and total_steps > 0:
             progress_pct = max(0, min(100, int((step / total_steps) * 100)))
@@ -193,10 +208,15 @@ class CookidooAdapter(BaseApplianceAdapter):
             "recipe": recipe_name,
             "step": step,
             "total_steps": total_steps,
+            "step_instruction": cc.get("stepInstruction"),
             "timer_seconds": timer_sec,
             "target_temp": target_temp,
             "current_temp": current_temp,
             "speed": speed,
+            "blade_direction": cc.get("bladeDirection"),
+            "scale_weight_g": cc.get("scaleWeightG"),
+            "friend_connected": cc.get("friendConnected"),
+            "friend_state": cc.get("friendState"),
         }
 
         return ApplianceDevice(
@@ -232,14 +252,32 @@ class CookidooAdapter(BaseApplianceAdapter):
                 "Turbo",
                 "Pre-clean",
                 "Kettle",
+                "Blend",
                 "Sous-vide",
                 "Slow Cook",
+                "Fermentation",
+                "Rice Cooker",
+                "Thickening",
+                "Egg Boiler",
+                "Warm Up",
+                "Peeler",
+                "Grating",
+                "Slicing",
+                "Browning",
+                "Open Cooking",
+                "Steaming",
             ],
             supported_options={
-                "speed": ["0.5", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"],
+                "speed": ["Soft", "0.5", "1", "1.5", "2", "2.5", "3", "3.5", "4", "4.5", "5", "6", "7", "8", "9", "10", "Turbo"],
+                "blade_direction": ["clockwise", "reverse"],
+                "varoma": ["off", "on"],
             },
+            alerts=alerts,
             extra={
                 "model_generation": model,
+                "core_temp": float(core_temp) if core_temp is not None else None,
+                "core_target_temp": float(core_target) if core_target is not None else None,
+                "probe_battery_pct": probe_battery,
                 "cooking_center": cooking_center_extra,
                 "myweek": myweek_summary,
             },
@@ -264,15 +302,24 @@ class CookidooAdapter(BaseApplianceAdapter):
             )
             return
         if command == CMD_SET_OPTION:
-            await self._request(
-                "POST",
-                endpoint,
-                {
-                    "action": "set_option",
-                    "speed": params.get("speed"),
-                    "timer": params.get("timer"),
-                },
-            )
+            if "option" in params:
+                opt = str(params["option"])
+                val = params.get("value")
+                await self._request(
+                    "POST",
+                    endpoint,
+                    {"action": "set_option", opt: val},
+                )
+            else:
+                await self._request(
+                    "POST",
+                    endpoint,
+                    {
+                        "action": "set_option",
+                        "speed": params.get("speed"),
+                        "timer": params.get("timer"),
+                    },
+                )
             return
         if command == CMD_SET_PROGRAM:
             await self._request(

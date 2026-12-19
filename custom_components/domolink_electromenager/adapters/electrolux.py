@@ -7,9 +7,14 @@ from typing import Any
 import aiohttp
 
 from ..const import (
+    CMD_DOCK_RETURN,
     CMD_PAUSE,
     CMD_POWER_OFF,
     CMD_POWER_ON,
+    CMD_RESET_CONSUMABLE,
+    CMD_SET_CHILD_LOCK,
+    CMD_SET_DELAY_START,
+    CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_SET_TEMPERATURE,
     CMD_START,
@@ -23,7 +28,7 @@ from ..const import (
     CONF_USE_LOCAL,
     CONF_USERNAME,
 )
-from ..models import ApplianceCategory, ApplianceDevice, ConsumableItem
+from ..models import ApplianceAlert, ApplianceCategory, ApplianceDevice, ConsumableItem
 from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 
 ELECTROLUX_API_DELTA = "https://api.delta.electrolux.com"
@@ -156,6 +161,11 @@ class ElectroluxAdapter(BaseApplianceAdapter):
     def parse_hacl_properties(state_payload: dict[str, Any]) -> dict[str, Any]:
         """Parse HACL properties from either reported dict or HACL list."""
         reported = dict(state_payload.get("properties", {}).get("reported", {}))
+        for sub_key in ("userSelections", "fridge", "freezer", "extraZone", "fCMiscellaneousState"):
+            sub = reported.get(sub_key)
+            if isinstance(sub, dict):
+                for k, v in sub.items():
+                    reported.setdefault(k, v)
         for item in state_payload.get("hacl", []):
             name = item.get("propertyName") or item.get("haclCode")
             if not name:
@@ -197,15 +207,71 @@ class ElectroluxAdapter(BaseApplianceAdapter):
             ("airFilterState", "air_filter", "Filtre à air"),
             ("waterFilterState", "water_filter", "Filtre à eau"),
             ("humidityFilterState", "humidity_filter", "Filtre d'humidité"),
+            ("adTankADetergentLevel", "autodose_detergent", "AutoDose Lessive"),
+            ("adTankBSoftenerLevel", "autodose_softener", "AutoDose Adoucissant"),
+            ("FilterLife", "filter_life", "Filtre purificateur"),
+            ("filterLife_1", "hepa_filter", "Filtre HEPA"),
         ):
             val = props.get(prop_key) or props.get(prop_key.upper())
             if val is not None:
                 pct = int(val) if isinstance(val, (int, float)) else (15 if str(val).upper() == "REPLACE" else 90)
                 consumables.append(self.build_consumable(item_key, label, pct, resettable=True))
 
+        alerts: list[ApplianceAlert] = []
+        if props.get("rinseAidState") == "LOW":
+            alerts.append(self.build_alert("rinse_aid_low", "warning", "Liquide de rinçage bas"))
+        if props.get("saltState") == "LOW":
+            alerts.append(self.build_alert("salt_low", "warning", "Sel régénérant bas"))
+        if props.get("waterTankEmpty") is True:
+            alerts.append(self.build_alert("water_tank_empty", "warning", "Réservoir d'eau vide"))
+
+        zones: list[dict[str, Any]] = []
+        reported_raw = (state_payload or {}).get("properties", {}).get("reported", {})
+        for z_key, z_label in (("fridge", "Réfrigérateur"), ("freezer", "Congélateur"), ("extraZone", "Zone extra")):
+            z_blk = reported_raw.get(z_key)
+            if isinstance(z_blk, dict):
+                zones.append({
+                    "name": z_label,
+                    "current_temp": z_blk.get("temperatureC"),
+                    "target_temp": z_blk.get("targetTemperatureC"),
+                })
+
+        pm25 = props.get("pm25") or props.get("PM2_5")
+        humidity = props.get("Humidity") or props.get("humidity")
+        air_quality = (
+            {
+                "pm1": props.get("pm1"),
+                "pm25": pm25,
+                "pm10": props.get("pm10"),
+                "voc": props.get("tvoc"),
+                "co2": props.get("eco2"),
+                "humidity": humidity,
+            }
+            if any(props.get(k) is not None for k in ("pm25", "PM2_5", "tvoc", "eco2"))
+            else None
+        )
+        fanspeed = props.get("Fanspeed") or props.get("hoodFanLevel")
+        speed_pct = min(100, int(fanspeed) * 11) if isinstance(fanspeed, (int, float)) else None
+        battery_pct = props.get("batteryStatus")
+        core_temp = props.get("foodProbeTemperatureC")
+        core_target = props.get("targetFoodProbeTemperatureC")
+
+        supported_options: dict[str, list[str]] = {}
+        if category == ApplianceCategory.LAUNDRY:
+            supported_options["spin_speed"] = ["400", "800", "1000", "1200", "1400", "1600"]
+            supported_options["steam"] = ["off", "low", "medium", "high"]
+        elif category == ApplianceCategory.REFRIGERATION:
+            supported_options["holiday"] = ["true", "false"]
+            supported_options["fast_cool"] = ["true", "false"]
+            supported_options["fast_freeze"] = ["true", "false"]
+        elif category == ApplianceCategory.AIR_TREATMENT:
+            supported_options["work_mode"] = ["Auto", "Manual", "Quiet", "Smart"]
+            supported_options["ionizer"] = ["true", "false"]
+
         target_temp = props.get("targetTemperatureC") or props.get("targetTemperature")
-        current_temp = props.get("displayTemperatureC") or props.get("cavityTemperatureC")
+        current_temp = props.get("displayTemperatureC") or props.get("cavityTemperatureC") or props.get("Temp")
         rem_sec = props.get("timeToEnd")
+        delay_sec = props.get("startTime")
 
         return ApplianceDevice(
             uid=self.make_uid(app_id),
@@ -220,21 +286,36 @@ class ElectroluxAdapter(BaseApplianceAdapter):
             connection_mode="local" if self.config.get(CONF_USE_LOCAL) and self.config.get(CONF_HOST) else "cloud_rest",
             online=online,
             state=state,
-            program_name=props.get("program") or props.get("OVEN_PROGRAM"),
+            program_name=props.get("program") or props.get("programUID") or props.get("OVEN_PROGRAM") or props.get("Workmode"),
             program_phase=program_phase,
             remaining_seconds=int(rem_sec) if rem_sec is not None else None,
+            delay_start_seconds=int(delay_sec) if delay_sec is not None else None,
             target_temp=float(target_temp) if target_temp is not None else None,
             current_temp=float(current_temp) if current_temp is not None else None,
             spin_speed=f"{props['spinSpeed']} rpm" if props.get("spinSpeed") else None,
+            dryness_level=str(props["drynessValue"]) if props.get("drynessValue") is not None else None,
             supports_power=True,
             is_on=raw_state != "OFF",
             supports_start_pause=True,
             supports_stop=True,
+            supports_delay_start=category in (ApplianceCategory.LAUNDRY, ApplianceCategory.DISHWASHER, ApplianceCategory.COOKING),
             remote_start_ready=props.get("remoteControl") in ("ENABLED", True),
+            child_lock=bool(props["childLock"]) if "childLock" in props else None,
             door_open=props.get("doorState") == "OPEN" if "doorState" in props else None,
+            supported_options=supported_options,
             consumables=consumables,
+            alerts=alerts,
             extra={
                 "oven_function_current_phase": oven_phase,
+                "zones": zones,
+                "air_quality": air_quality,
+                "pm25": pm25,
+                "humidity": humidity,
+                "speed_pct": speed_pct,
+                "core_temp": core_temp,
+                "core_target_temp": core_target,
+                "battery": battery_pct,
+                "battery_pct": battery_pct,
                 "hacl_properties": props,
             },
         )
@@ -256,10 +337,35 @@ class ElectroluxAdapter(BaseApplianceAdapter):
             body = {"executeCommand": "ON"}
         elif command == CMD_POWER_OFF:
             body = {"executeCommand": "OFF"}
+        elif command == CMD_DOCK_RETURN:
+            body = {"executeCommand": "HOME"}
         elif command == CMD_SET_PROGRAM:
             body = {"program": params.get("program")}
         elif command == CMD_SET_TEMPERATURE:
             body = {"targetTemperatureC": params.get("temperature")}
+        elif command == CMD_SET_DELAY_START:
+            secs = int(params["seconds"]) if "seconds" in params else int(params.get("minutes", 0)) * 60
+            body = {"startTime": secs}
+        elif command == CMD_SET_CHILD_LOCK:
+            body = {"childLock": bool(params.get("enabled", True))}
+        elif command == CMD_RESET_CONSUMABLE:
+            body = {"resetConsumable": params.get("key", "filter")}
+        elif command == CMD_SET_OPTION:
+            opt = str(params.get("option", ""))
+            val = params.get("value")
+            is_true = str(val).lower() in ("true", "1", "on") or val is True
+            opt_map = {
+                "holiday": ("vacationHolidayMode", is_true),
+                "fast_cool": ("fastCool", is_true),
+                "fast_freeze": ("fastFreeze", is_true),
+                "work_mode": ("Workmode", val),
+                "ionizer": ("Ionizer", is_true),
+                "speed_pct": ("Fanspeed", max(1, min(9, int(val) // 11)) if str(val).isdigit() else val),
+                "spin_speed": ("analogSpinSpeed", val),
+                "steam": ("steamValue", val),
+            }
+            k, v = opt_map.get(opt, (opt, val))
+            body = {k: v}
         else:
             raise ValueError(f"Unsupported Electrolux command: {command}")
 

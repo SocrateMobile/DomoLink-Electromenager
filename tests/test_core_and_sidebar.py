@@ -324,6 +324,18 @@ def _install_ha_mocks() -> dict[str, Any]:
                 setattr(m, cname, MagicMock())
             elif cname.endswith("Entity"):
                 setattr(m, cname, type(cname, (_MockEntityBase,), {}))
+            elif cname.endswith("EntityDescription"):
+                @dataclass(frozen=True, kw_only=True)
+                class _MockEntityDescription:
+                    key: str = ""
+                    name: str | None = None
+                    icon: str | None = None
+                    device_class: Any = None
+                    native_unit_of_measurement: Any = None
+                    state_class: Any = None
+                    entity_category: Any = None
+
+                setattr(m, cname, _MockEntityDescription)
             else:
                 setattr(m, cname, type(cname, (), {}))
         sys.modules[f"homeassistant.components.{mod_name}"] = m
@@ -682,3 +694,78 @@ def test_all_brands_have_auth_links_and_discovery() -> None:
     assert infer_brand_from_zeroconf("_liebherr._tcp.local.") == "liebherr"
     assert infer_brand_from_zeroconf("_fb._tcp.local.") == "electrolux"
     assert infer_brand_from_zeroconf("_http._tcp.local.", "Roomba-3123") == "irobot"
+
+
+def test_ws_command_uid_only_and_new_sensors_vacuum() -> None:
+    """ws_command resolves uid-only payloads from frontend and new sensors/vacuum read normalized extra keys."""
+    from custom_components.domolink_electromenager.sensor import SENSOR_DESCRIPTIONS
+    from custom_components.domolink_electromenager.vacuum import DomoLinkRobotVacuum
+
+    async def _run() -> None:
+        hass = HomeAssistant()
+        registry = ApplianceRegistry()
+        hass.data[DOMAIN] = {"registry": registry}
+
+        entry = ConfigEntry(entry_id="e_uid", data={CONF_BRAND: "roborock"})
+        dev = ApplianceDevice(
+            uid="e_uid_rr1",
+            entry_id="e_uid",
+            native_id="rr1",
+            brand="roborock",
+            brand_display="Roborock",
+            adapter="roborock",
+            model="S8 MaxV Ultra",
+            name="Roborock S8",
+            category=ApplianceCategory.ROBOT_VACUUM,
+            state="cleaning",
+            delay_start_seconds=600,
+            supported_options={"suction_mode": ["Quiet", "Balanced", "Turbo", "Max"]},
+            extra={
+                "battery_pct": 88,
+                "suction_mode": "Turbo",
+                "cleaned_area_m2": 42.5,
+                "core_temp": 65.0,
+                "air_quality": {"aqi": 2, "pm25": 8, "humidity": 45},
+            },
+        )
+        adapter = _make_adapter([dev])
+        coord = DomoLinkElectroCoordinator(hass, entry, adapter=adapter)
+        coord.data = {dev.uid: dev}
+        registry.register_coordinator(entry.entry_id, coord)
+
+        # Call ws_command with uid-only (as sent by the frontend panel)
+        conn = MagicMock()
+        await integration.ws_command(
+            hass,
+            conn,
+            {
+                "id": 10,
+                "type": f"{DOMAIN}/command",
+                "uid": "e_uid_rr1",
+                "command": "pause",
+            },
+        )
+        adapter.async_execute_command.assert_awaited_once_with("rr1", "pause", None)
+        conn.send_result.assert_called_once_with(10, {"ok": True})
+
+        # Verify new sensors
+        by_key = {d.key: d for d in SENSOR_DESCRIPTIONS}
+        assert by_key["battery"].exists_fn(dev) and by_key["battery"].value_fn(dev) == 88
+        assert by_key["pm25"].exists_fn(dev) and by_key["pm25"].value_fn(dev) == 8
+        assert by_key["humidity"].exists_fn(dev) and by_key["humidity"].value_fn(dev) == 45
+        assert by_key["aqi"].exists_fn(dev) and by_key["aqi"].value_fn(dev) == 2
+        assert by_key["cleaned_area"].exists_fn(dev) and by_key["cleaned_area"].value_fn(dev) == 42.5
+        assert by_key["core_temperature"].exists_fn(dev) and by_key["core_temperature"].value_fn(dev) == 65.0
+        assert by_key["delay_start"].exists_fn(dev) and by_key["delay_start"].value_fn(dev) == 600
+
+        # Verify vacuum entity reads battery_pct and suction_mode
+        vac = DomoLinkRobotVacuum(coord, dev.uid)
+        assert vac.battery_level == 88
+        assert vac.fan_speed == "Turbo"
+        assert vac.fan_speed_list == ["Quiet", "Balanced", "Turbo", "Max"]
+        await vac.async_set_fan_speed("Max")
+        adapter.async_execute_command.assert_awaited_with(
+            "rr1", "set_option", {"option": "suction_mode", "value": "Max"}
+        )
+
+    asyncio.run(_run())

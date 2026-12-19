@@ -7,6 +7,7 @@ from typing import Any
 import aiohttp
 
 from ..const import (
+    CMD_DOCK_RETURN,
     CMD_PAUSE,
     CMD_POWER_OFF,
     CMD_POWER_ON,
@@ -42,11 +43,56 @@ _CATEGORY_MAP: dict[str, ApplianceCategory] = {
     "hood": ApplianceCategory.COOKING,
     "microwave": ApplianceCategory.COOKING,
     "warmingdrawer": ApplianceCategory.COOKING,
+    "cookprocessor": ApplianceCategory.COOKING,
+    "foodthermometer": ApplianceCategory.COOKING,
     "fridgefreezer": ApplianceCategory.REFRIGERATION,
     "refrigerator": ApplianceCategory.REFRIGERATION,
     "freezer": ApplianceCategory.REFRIGERATION,
     "winecooler": ApplianceCategory.REFRIGERATION,
     "coffeemaker": ApplianceCategory.COFFEE,
+    "cleaningrobot": ApplianceCategory.ROBOT_VACUUM,
+    "airconditioner": ApplianceCategory.AIR_TREATMENT,
+    "airpurifier": ApplianceCategory.AIR_TREATMENT,
+}
+
+_FALLBACK_PROGRAMS: dict[ApplianceCategory, list[str]] = {
+    ApplianceCategory.LAUNDRY: ["Cotton", "Eco4060", "EasyCare", "Mix", "DelicatesSilk", "Wool", "Quick15"],
+    ApplianceCategory.DISHWASHER: ["Eco50", "Auto2", "Intensiv70", "Kurz60", "Glas40", "PreRinse"],
+    ApplianceCategory.COOKING: ["HotAir", "TopBottomHeating", "PizzaSetting", "GrillLargeArea", "PreHeating"],
+    ApplianceCategory.COFFEE: ["Espresso", "Coffee", "Cappuccino", "LatteMacchiato", "EspressoMacchiato"],
+    ApplianceCategory.ROBOT_VACUUM: ["Auto", "Silent", "Turbo", "Docking"],
+    ApplianceCategory.AIR_TREATMENT: ["Auto", "Cool", "Heat", "Dry", "FanOnly"],
+}
+
+_OPTION_KEY_MAP: dict[str, str] = {
+    "spin_speed": "LaundryCare.Washer.Option.SpinSpeed",
+    "temperature": "LaundryCare.Washer.Option.Temperature",
+    "dryness_level": "LaundryCare.Dryer.Option.DryingTarget",
+    "vario_speed": "Dishcare.Dishwasher.Option.VarioSpeedPlus",
+    "silence_on_demand": "Dishcare.Dishwasher.Option.SilenceOnDemand",
+    "extra_dry": "Dishcare.Dishwasher.Option.ExtraDry",
+    "hygiene_plus": "Dishcare.Dishwasher.Option.HygienePlus",
+    "half_load": "Dishcare.Dishwasher.Option.HalfLoad",
+    "intensiv_zone": "Dishcare.Dishwasher.Option.IntensivZone",
+    "fast_preheat": "Cooking.Oven.Option.FastPreHeat",
+    "coffee_strength": "ConsumerProducts.CoffeeMaker.Option.CoffeeStrength",
+    "bean_amount": "ConsumerProducts.CoffeeMaker.Option.BeanAmount",
+    "fill_quantity": "ConsumerProducts.CoffeeMaker.Option.FillQuantity",
+    "venting_level": "Cooking.Common.Option.Hood.VentingLevel",
+    "intensive_level": "Cooking.Common.Option.Hood.IntensiveLevel",
+    "cleaning_mode": "ConsumerProducts.CleaningRobot.Option.CleaningMode",
+    "suction": "ConsumerProducts.CleaningRobot.Option.SuctionPower",
+    "water_flow": "ConsumerProducts.CleaningRobot.Option.WaterFlowRate",
+    "fan_speed_mode": "HeatingVentilationAirConditioning.AirConditioner.Option.FanSpeedMode",
+    "holiday": "Refrigeration.Common.Setting.VacationMode",
+    "vacation_mode": "Refrigeration.Common.Setting.VacationMode",
+    "eco_mode": "Refrigeration.Common.Setting.EcoMode",
+    "fresh_mode": "Refrigeration.Common.Setting.FreshMode",
+    "sabbath_mode": "Refrigeration.Common.Setting.SabbathMode",
+    "super_cool": "Refrigeration.Common.Setting.Refrigerator.SuperMode",
+    "super_freeze": "Refrigeration.Common.Setting.Freezer.SuperMode",
+    "lighting": "BSH.Common.Setting.Lighting",
+    "ambient_light": "BSH.Common.Setting.AmbientLightEnabled",
 }
 
 _OP_STATE_MAP: dict[str, str] = {
@@ -68,6 +114,11 @@ class HomeConnectAdapter(BaseApplianceAdapter):
     brand_key = "home_connect"
     display_name = "Home Connect"
     supports_local = True
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._program_maps: dict[str, dict[str, str]] = {}
+        self._device_categories: dict[str, ApplianceCategory] = {}
 
     def _base_url(self) -> str:
         if self.config.get(CONF_USE_LOCAL) and self.config.get(CONF_HOST):
@@ -177,15 +228,25 @@ class HomeConnectAdapter(BaseApplianceAdapter):
             prog_resp = await self._request(
                 "GET", f"/homeappliances/{ha_id}/programs/active", allow_404=True
             )
+            avail_resp = await self._request(
+                "GET", f"/homeappliances/{ha_id}/programs/available", allow_404=True
+            )
+            selected_resp = await self._request(
+                "GET", f"/homeappliances/{ha_id}/programs/selected", allow_404=True
+            )
             settings_resp = await self._request(
                 "GET", f"/homeappliances/{ha_id}/settings", allow_404=True
             )
+            avail_data = avail_resp.get("data", {})
+            avail_progs = avail_data.get("programs") if isinstance(avail_data, dict) else None
             devices.append(
                 self.normalize_appliance(
                     raw,
                     status_items=status_resp.get("data", {}).get("status", []),
                     active_program=prog_resp.get("data", {}),
                     settings_items=settings_resp.get("data", {}).get("settings", []),
+                    available_programs=avail_progs if isinstance(avail_progs, list) else None,
+                    selected_program=selected_resp.get("data", {}),
                 )
             )
         return devices
@@ -196,12 +257,15 @@ class HomeConnectAdapter(BaseApplianceAdapter):
         status_items: list[dict[str, Any]] | None = None,
         active_program: dict[str, Any] | None = None,
         settings_items: list[dict[str, Any]] | None = None,
+        available_programs: list[dict[str, Any]] | None = None,
+        selected_program: dict[str, Any] | None = None,
     ) -> ApplianceDevice:
         ha_id = str(raw.get("haId", ""))
         raw_type = str(raw.get("type", ""))
         category = _CATEGORY_MAP.get(
             raw_type.lower(), self.infer_category(raw_type)
         )
+        self._device_categories[ha_id] = category
         status_map = {
             item["key"]: item.get("value")
             for item in (status_items or [])
@@ -212,7 +276,8 @@ class HomeConnectAdapter(BaseApplianceAdapter):
             for item in (settings_items or [])
             if "key" in item
         }
-        options_list = (active_program or {}).get("options", [])
+        prog_source = active_program or selected_program or {}
+        options_list = prog_source.get("options", [])
         options_map = {
             opt["key"]: opt.get("value")
             for opt in options_list
@@ -251,11 +316,27 @@ class HomeConnectAdapter(BaseApplianceAdapter):
             is_on = False
 
         child_lock = settings_map.get("BSH.Common.Setting.ChildLock")
-        prog_key = (active_program or {}).get("key")
+        prog_key = prog_source.get("key")
         program_name = (
-            (active_program or {}).get("name")
+            prog_source.get("name")
             or (prog_key.split(".")[-1] if isinstance(prog_key, str) and prog_key else None)
         )
+
+        # Programs discovery & short-name mapping
+        supported_programs: list[str] = []
+        prog_map: dict[str, str] = {}
+        for p in available_programs or []:
+            if not isinstance(p, dict) or not p.get("key"):
+                continue
+            full_k = str(p["key"])
+            short_k = str(p.get("name") or full_k.split(".")[-1])
+            supported_programs.append(short_k)
+            prog_map[short_k] = full_k
+            prog_map[full_k] = full_k
+        if not supported_programs:
+            supported_programs = list(_FALLBACK_PROGRAMS.get(category, []))
+        if prog_map:
+            self._program_maps[ha_id] = prog_map
 
         remaining_s = self._as_int(options_map.get("BSH.Common.Option.RemainingProgramTime"))
         elapsed_s = self._as_int(options_map.get("BSH.Common.Option.ElapsedProgramTime"))
@@ -268,6 +349,43 @@ class HomeConnectAdapter(BaseApplianceAdapter):
         consumables, alerts = self._extract_consumables_and_alerts(
             category, status_map, options_map, settings_map
         )
+
+        zones: list[dict[str, Any]] = []
+        if category == ApplianceCategory.REFRIGERATION:
+            for z_label, cur_k, set_k in (
+                ("Réfrigérateur", "Refrigeration.FridgeFreezer.Status.CurrentTemperatureRefrigerator", "Refrigeration.Common.Setting.Refrigerator.SetpointTemperature"),
+                ("Réfrigérateur (FF)", "Refrigeration.FridgeFreezer.Status.CurrentTemperatureRefrigerator", "Refrigeration.FridgeFreezer.Setting.SetpointTemperatureRefrigerator"),
+                ("Congélateur", "Refrigeration.FridgeFreezer.Status.CurrentTemperatureFreezer", "Refrigeration.Common.Setting.Freezer.SetpointTemperature"),
+                ("Congélateur (FF)", "Refrigeration.FridgeFreezer.Status.CurrentTemperatureFreezer", "Refrigeration.FridgeFreezer.Setting.SetpointTemperatureFreezer"),
+                ("Chiller", "Refrigeration.FridgeFreezer.Status.CurrentTemperatureChiller", "Refrigeration.FridgeFreezer.Setting.SetpointTemperatureChiller"),
+                ("Cave Zone 1", "Refrigeration.Common.Status.WineCompartment.CurrentTemperature", "Refrigeration.Common.Setting.WineCompartment.SetpointTemperature"),
+                ("Cave Zone 2", "Refrigeration.Common.Status.WineCompartment2.CurrentTemperature", "Refrigeration.Common.Setting.WineCompartment2.SetpointTemperature"),
+                ("Cave Zone 3", "Refrigeration.Common.Status.WineCompartment3.CurrentTemperature", "Refrigeration.Common.Setting.WineCompartment3.SetpointTemperature"),
+            ):
+                cur_v = self._as_float(status_map.get(cur_k))
+                tgt_v = self._as_float(settings_map.get(set_k))
+                if (cur_v is not None or tgt_v is not None) and not any(z["name"].split(" (")[0] == z_label.split(" (")[0] for z in zones):
+                    zones.append({"name": z_label.split(" (")[0], "current_temp": cur_v, "target_temp": tgt_v})
+
+        core_temp = self._as_float(
+            status_map.get("Cooking.Oven.Status.MeatProbeTemperature")
+            or options_map.get("Cooking.Oven.Option.MeatProbeTemperature")
+        )
+        battery_pct = self._as_int(status_map.get("BSH.Common.Status.BatteryLevel"))
+        supported_options: dict[str, list[str]] = {}
+        if category == ApplianceCategory.LAUNDRY:
+            supported_options["spin_speed"] = ["RPM400", "RPM800", "RPM1200", "RPM1400", "RPM1600"]
+            supported_options["dryness_level"] = ["IronDry", "CupboardDry", "CupboardDryPlus"]
+        elif category == ApplianceCategory.DISHWASHER:
+            supported_options["vario_speed"] = ["true", "false"]
+            supported_options["extra_dry"] = ["true", "false"]
+            supported_options["half_load"] = ["true", "false"]
+        elif category == ApplianceCategory.REFRIGERATION:
+            supported_options["holiday"] = ["true", "false"]
+            supported_options["super_cool"] = ["true", "false"]
+            supported_options["super_freeze"] = ["true", "false"]
+        elif category == ApplianceCategory.ROBOT_VACUUM:
+            supported_options["suction"] = ["Quiet", "Auto", "Turbo"]
 
         connection_mode = (
             "local"
@@ -305,11 +423,18 @@ class HomeConnectAdapter(BaseApplianceAdapter):
             remote_start_ready=remote_start_ready,
             child_lock=bool(child_lock) if child_lock is not None else None,
             door_open=door_open,
+            supported_programs=supported_programs,
+            supported_options=supported_options,
             consumables=consumables,
             alerts=alerts,
             extra={
                 "brand_oem": raw.get("brand"),
                 "ws_endpoint": WS_ENDPOINT,
+                "zones": zones,
+                "core_temp": core_temp,
+                "battery": battery_pct,
+                "battery_pct": battery_pct,
+                "lighting": settings_map.get("BSH.Common.Setting.Lighting"),
                 "status": status_map,
                 "settings": settings_map,
             },
@@ -369,9 +494,16 @@ class HomeConnectAdapter(BaseApplianceAdapter):
         elif category == ApplianceCategory.REFRIGERATION:
             target_temp = self._as_float(
                 settings.get("Refrigeration.FridgeFreezer.Setting.SetpointTemperatureRefrigerator")
+                or settings.get("Refrigeration.Common.Setting.Refrigerator.SetpointTemperature")
+                or settings.get("Refrigeration.Common.Setting.WineCompartment.SetpointTemperature")
             )
             current_temp = self._as_float(
                 status.get("Refrigeration.FridgeFreezer.Status.CurrentTemperatureRefrigerator")
+                or status.get("Refrigeration.Common.Status.WineCompartment.CurrentTemperature")
+            )
+        elif category == ApplianceCategory.AIR_TREATMENT:
+            target_temp = self._as_float(
+                options.get("HeatingVentilationAirConditioning.AirConditioner.Option.SetpointTemperature")
             )
         return target_temp, current_temp, spin_speed, dryness_level
 
@@ -420,12 +552,16 @@ class HomeConnectAdapter(BaseApplianceAdapter):
         params: dict[str, Any] | None = None,
     ) -> None:
         params = params or {}
+        prog_map = self._program_maps.get(appliance_id, {})
+        cat = self._device_categories.get(appliance_id)
+
         if command == CMD_START:
             if "program" in params:
+                resolved = prog_map.get(str(params["program"]), params["program"])
                 await self._request(
                     "PUT",
                     f"/homeappliances/{appliance_id}/programs/active",
-                    json_body={"data": {"key": params["program"], "options": params.get("options", [])}},
+                    json_body={"data": {"key": resolved, "options": params.get("options", [])}},
                 )
             else:
                 await self._request(
@@ -444,6 +580,12 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                 "DELETE",
                 f"/homeappliances/{appliance_id}/programs/active",
             )
+        elif command == CMD_DOCK_RETURN:
+            await self._request(
+                "PUT",
+                f"/homeappliances/{appliance_id}/programs/active",
+                json_body={"data": {"key": "ConsumerProducts.CleaningRobot.Program.Basic.Docking"}},
+            )
         elif command in (CMD_POWER_ON, CMD_POWER_OFF):
             state_val = (
                 "BSH.Common.EnumType.PowerState.On"
@@ -459,26 +601,46 @@ class HomeConnectAdapter(BaseApplianceAdapter):
             prog_key = params.get("program")
             if not prog_key:
                 raise ValueError("Missing 'program' parameter")
+            resolved = prog_map.get(str(prog_key), prog_key)
             await self._request(
                 "PUT",
                 f"/homeappliances/{appliance_id}/programs/active",
-                json_body={"data": {"key": prog_key, "options": params.get("options", [])}},
+                json_body={"data": {"key": resolved, "options": params.get("options", [])}},
             )
         elif command == CMD_SET_TEMPERATURE:
-            key = params.get("key", "Cooking.Oven.Option.SetpointTemperature")
+            default_key = (
+                "Refrigeration.FridgeFreezer.Setting.SetpointTemperatureRefrigerator"
+                if cat == ApplianceCategory.REFRIGERATION
+                else (
+                    "HeatingVentilationAirConditioning.AirConditioner.Option.SetpointTemperature"
+                    if cat == ApplianceCategory.AIR_TREATMENT
+                    else "Cooking.Oven.Option.SetpointTemperature"
+                )
+            )
+            key = params.get("key", default_key)
+            endpoint = (
+                f"/homeappliances/{appliance_id}/settings/{key}"
+                if ".Setting." in key
+                else f"/homeappliances/{appliance_id}/programs/active/options/{key}"
+            )
             await self._request(
                 "PUT",
-                f"/homeappliances/{appliance_id}/programs/active/options/{key}",
+                endpoint,
                 json_body={"data": {"key": key, "value": params.get("temperature")}},
             )
         elif command == CMD_SET_DELAY_START:
+            secs = (
+                int(params["seconds"])
+                if "seconds" in params
+                else int(params.get("minutes", 0)) * 60
+            )
             await self._request(
                 "PUT",
                 f"/homeappliances/{appliance_id}/programs/active/options/BSH.Common.Option.StartInRelative",
                 json_body={
                     "data": {
                         "key": "BSH.Common.Option.StartInRelative",
-                        "value": int(params.get("seconds", 0)),
+                        "value": secs,
                     }
                 },
             )
@@ -494,13 +656,22 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                 },
             )
         elif command == CMD_SET_OPTION:
-            key = params.get("key")
-            if not key:
-                raise ValueError("Missing 'key' parameter")
+            raw_opt = params.get("key") or params.get("option")
+            if not raw_opt:
+                raise ValueError("Missing 'key' or 'option' parameter")
+            key = _OPTION_KEY_MAP.get(str(raw_opt), str(raw_opt))
+            val = params.get("value")
+            if isinstance(val, str) and val.lower() in ("true", "false"):
+                val = val.lower() == "true"
+            endpoint = (
+                f"/homeappliances/{appliance_id}/settings/{key}"
+                if ".Setting." in key
+                else f"/homeappliances/{appliance_id}/programs/active/options/{key}"
+            )
             await self._request(
                 "PUT",
-                f"/homeappliances/{appliance_id}/programs/active/options/{key}",
-                json_body={"data": {"key": key, "value": params.get("value")}},
+                endpoint,
+                json_body={"data": {"key": key, "value": val}},
             )
         else:
             raise ValueError(f"Unsupported Home Connect command: {command}")

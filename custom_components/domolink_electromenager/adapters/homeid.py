@@ -6,9 +6,15 @@ from typing import Any
 import aiohttp
 
 from ..const import (
+    CMD_DOCK_DRY_MOP,
+    CMD_DOCK_EMPTY,
+    CMD_DOCK_RETURN,
+    CMD_DOCK_WASH_MOP,
     CMD_PAUSE,
     CMD_POWER_OFF,
     CMD_POWER_ON,
+    CMD_RESET_CONSUMABLE,
+    CMD_SET_CHILD_LOCK,
     CMD_SET_DELAY_START,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
@@ -151,8 +157,24 @@ class HomeIdAdapter(BaseApplianceAdapter):
     ) -> ApplianceDevice:
         aqi = raw.get("iaql", raw.get("aqi"))
         pm25 = raw.get("pm25")
+        voc = raw.get("gas", raw.get("tvoc"))
+        humidity = raw.get("rh")
+        temp = raw.get("temp")
         power = raw.get("pwr") in ("1", 1, True)
-        mode = raw.get("mode", "auto")
+        mode_map = {"P": "auto", "AG": "allergen", "S": "sleep", "T": "turbo", "B": "bacteria", "N": "night", "M": "manual"}
+        raw_mode = str(raw.get("mode", "auto"))
+        mode = mode_map.get(raw_mode, raw_mode)
+        om = raw.get("om")
+        speed_pct = {"1": 25, "2": 50, "3": 75, "s": 15, "t": 100}.get(str(om).lower()) if om is not None else None
+        delay_s = int(raw["dt"]) * 60 if raw.get("dt") is not None else None
+        child_lock = bool(raw["cl"]) if "cl" in raw else None
+
+        alerts: list[ApplianceAlert] = []
+        if raw.get("wl") == 0 and raw.get("func") == "PH":
+            alerts.append(self.build_alert("water_empty", "warning", "Réservoir d'eau humidificateur vide"))
+        if raw.get("err"):
+            alerts.append(self.build_alert(f"condor_err_{raw['err']}", "warning", f"Alerte purificateur (code {raw['err']})"))
+
         consumables = self._build_air_consumables(raw)
         return ApplianceDevice(
             uid=self.make_uid(native_id),
@@ -168,15 +190,29 @@ class HomeIdAdapter(BaseApplianceAdapter):
             online=True,
             state="running" if power else "idle",
             program_name=str(mode),
+            delay_start_seconds=delay_s,
+            current_temp=float(temp) if temp is not None else None,
             supports_power=True,
             is_on=power,
-            supported_programs=["auto", "sleep", "turbo", "gentle"],
+            supports_delay_start=raw.get("dt") is not None,
+            child_lock=child_lock,
+            supported_programs=["auto", "sleep", "turbo", "gentle", "allergen", "bacteria"],
+            supported_options={
+                "target_humidity": ["40", "50", "60", "70"],
+                "function_mode": ["P", "PH"],
+            },
             consumables=consumables,
+            alerts=alerts,
             extra={
                 "protocol": "condor_lan",
+                "humidity": humidity,
+                "pm25": pm25,
+                "speed_pct": speed_pct,
                 "air_quality": {
                     "aqi": aqi,
                     "pm25": pm25,
+                    "voc": voc,
+                    "humidity": humidity,
                     "allergen_index": aqi,
                 },
             },
@@ -190,17 +226,45 @@ class HomeIdAdapter(BaseApplianceAdapter):
         alerts: list[ApplianceAlert] = []
         consumables: list[ConsumableItem] = []
         extra: dict[str, Any] = {"device_type": dtype}
+        supported_options: dict[str, list[str]] = {}
+        min_temp: float | None = None
+        max_temp: float | None = None
+        child_lock: bool | None = bool(status["child_lock"]) if "child_lock" in status else None
 
-        if any(k in dtype for k in ("airfryer", "multicooker", "cook")):
+        if any(k in dtype for k in ("homerun", "robot", "vacuum")):
+            category = ApplianceCategory.ROBOT_VACUUM
+            target_temp = None
+            current_temp = None
+            remaining = status.get("remaining_seconds")
+            programs = ["Auto", "Room", "Zone", "Spot"]
+            supported_options["suction"] = ["eco", "normal", "strong", "max"]
+            supported_options["water_level"] = ["off", "low", "medium", "high"]
+            extra["battery"] = status.get("battery")
+            extra["battery_pct"] = status.get("battery")
+            extra["suction"] = status.get("suction")
+            extra["rooms"] = raw.get("rooms") or status.get("rooms") or []
+            extra["supports_auto_empty"] = True
+            extra["supports_mop_wash"] = True
+            extra["supports_mop_dry"] = True
+            supports_start_pause = True
+            supports_stop = True
+            supports_delay_start = False
+        elif any(k in dtype for k in ("airfryer", "multicooker", "cook")):
             category = ApplianceCategory.COOKING
             extra["autocook"] = status.get("autocook", raw.get("autocook"))
             extra["schedulecooking"] = status.get(
                 "schedulecooking", raw.get("schedulecooking")
             )
+            extra["core_temp"] = status.get("probe_temp")
             target_temp = status.get("target_temp")
             current_temp = status.get("current_temp")
+            min_temp = 40.0
+            max_temp = 200.0
             remaining = status.get("remaining_seconds")
-            programs = ["Airfry", "Bake", "Grill", "Roast", "Keep Warm"]
+            programs = ["Airfry", "Bake", "Grill", "Roast", "Keep Warm", "Defrost"]
+            supported_options["air_speed"] = ["low", "high"]
+            if status.get("shake_reminder"):
+                alerts.append(self.build_alert("shake_reminder", "info", "Secouer le panier"))
             supports_start_pause = True
             supports_stop = True
             supports_delay_start = True
@@ -209,7 +273,16 @@ class HomeIdAdapter(BaseApplianceAdapter):
             target_temp = status.get("brew_temp")
             current_temp = None
             remaining = status.get("remaining_seconds")
-            programs = ["Espresso", "Cappuccino", "Latte Macchiato", "Americano"]
+            programs = [
+                "Espresso",
+                "Coffee",
+                "Cappuccino",
+                "Latte Macchiato",
+                "Americano",
+                "Flat White",
+                "Ristretto",
+            ]
+            supported_options["aroma_strength"] = ["1", "2", "3", "4", "5"]
             supports_start_pause = True
             supports_stop = True
             supports_delay_start = False
@@ -217,11 +290,19 @@ class HomeIdAdapter(BaseApplianceAdapter):
                 alerts.append(
                     self.build_alert("water_empty", "warning", "Réservoir d'eau vide")
                 )
+            if status.get("beans_empty"):
+                alerts.append(self.build_alert("beans_empty", "warning", "Bac à grains vide"))
+            if status.get("drip_tray_full"):
+                alerts.append(self.build_alert("drip_tray_full", "warning", "Bac d'égouttage plein"))
             if "descaling_pct" in status:
                 consumables.append(
                     self.build_consumable(
                         "descaling", "Détartrage", status["descaling_pct"], True
                     )
+                )
+            if "aqua_clean_pct" in status:
+                consumables.append(
+                    self.build_consumable("aqua_clean", "Filtre AquaClean", status["aqua_clean_pct"], True)
                 )
         elif "pet" in dtype:
             category = ApplianceCategory.OTHER
@@ -240,6 +321,8 @@ class HomeIdAdapter(BaseApplianceAdapter):
                 alerts.append(
                     self.build_alert("food_low", "warning", "Niveau de croquettes bas")
                 )
+            if "water_filter_pct" in status:
+                consumables.append(self.build_consumable("water_filter", "Filtre fontaine", int(status["water_filter_pct"]), True))
         else:
             category = ApplianceCategory.AIR_TREATMENT
             target_temp = None
@@ -249,6 +332,8 @@ class HomeIdAdapter(BaseApplianceAdapter):
             supports_start_pause = False
             supports_stop = False
             supports_delay_start = False
+            extra["humidity"] = status.get("rh")
+            extra["pm25"] = status.get("pm25")
             extra["air_quality"] = {
                 "aqi": status.get("aqi", status.get("iaql")),
                 "pm25": status.get("pm25"),
@@ -275,12 +360,16 @@ class HomeIdAdapter(BaseApplianceAdapter):
             remaining_seconds=int(remaining) if remaining is not None else None,
             target_temp=float(target_temp) if target_temp is not None else None,
             current_temp=float(current_temp) if current_temp is not None else None,
+            min_temp=min_temp,
+            max_temp=max_temp,
             supports_power=True,
             is_on=state in ("running", "paused", "delayed"),
             supports_start_pause=supports_start_pause,
             supports_stop=supports_stop,
             supports_delay_start=supports_delay_start,
+            child_lock=child_lock,
             supported_programs=programs,
+            supported_options=supported_options,
             consumables=consumables,
             alerts=alerts,
             extra=extra,
@@ -292,6 +381,7 @@ class HomeIdAdapter(BaseApplianceAdapter):
             ("fltsts0", "pre_filter", "Pré-filtre"),
             ("fltsts1", "hepa_filter", "Filtre HEPA NanoProtect"),
             ("fltsts2", "carbon_filter", "Filtre charbon actif"),
+            ("wicksts", "wick_filter", "Mèche humidificateur"),
             ("hepa_pct", "hepa_filter", "Filtre HEPA NanoProtect"),
             ("carbon_pct", "carbon_filter", "Filtre charbon actif"),
         )
@@ -314,12 +404,27 @@ class HomeIdAdapter(BaseApplianceAdapter):
         params = params or {}
         if self._is_local:
             body: dict[str, Any] = {}
-            if command == CMD_POWER_ON:
+            if command in (CMD_POWER_ON, CMD_START):
                 body = {"pwr": "1"}
-            elif command == CMD_POWER_OFF:
+            elif command in (CMD_POWER_OFF, CMD_STOP):
                 body = {"pwr": "0"}
+            elif command == CMD_SET_CHILD_LOCK:
+                body = {"cl": bool(params.get("enabled", True))}
+            elif command == CMD_RESET_CONSUMABLE:
+                body = {"fltrst": params.get("key", "1")}
             elif command in (CMD_SET_PROGRAM, CMD_SET_OPTION):
-                body = {"mode": params.get("program") or params.get("option") or "auto"}
+                opt = params.get("option")
+                val = params.get("value")
+                if opt == "speed_pct":
+                    body = {"om": str(val)}
+                elif opt == "target_humidity":
+                    body = {"rhset": int(val)}
+                elif opt == "function_mode":
+                    body = {"func": str(val)}
+                elif opt == "light_brightness":
+                    body = {"aqil": int(val)}
+                else:
+                    body = {"mode": params.get("program") or val or opt or "auto"}
             else:
                 raise AdapterConnectionError(
                     f"Unsupported local HomeID command: {command}"
@@ -337,6 +442,12 @@ class HomeIdAdapter(BaseApplianceAdapter):
             CMD_SET_OPTION,
             CMD_SET_TEMPERATURE,
             CMD_SET_DELAY_START,
+            CMD_SET_CHILD_LOCK,
+            CMD_DOCK_RETURN,
+            CMD_DOCK_EMPTY,
+            CMD_DOCK_WASH_MOP,
+            CMD_DOCK_DRY_MOP,
+            CMD_RESET_CONSUMABLE,
         ):
             await self._request(
                 "POST",

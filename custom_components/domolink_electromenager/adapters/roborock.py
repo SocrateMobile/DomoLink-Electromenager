@@ -14,6 +14,7 @@ from ..const import (
     CMD_DOCK_WASH_MOP,
     CMD_PAUSE,
     CMD_RESET_CONSUMABLE,
+    CMD_SET_CHILD_LOCK,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_START,
@@ -37,8 +38,27 @@ ROBOROCK_API_HOSTS = {
 }
 ROBOROCK_AUTH_HOST = "https://api-eu.roborock.com"
 
-SUCTION_MODES = {101: "Quiet", 102: "Balanced", 103: "Turbo", 104: "Max", 105: "Off"}
-MOP_MODES = {200: "Off", 201: "Mild", 202: "Moderate", 203: "Intense"}
+SUCTION_MODES = {101: "Quiet", 102: "Balanced", 103: "Turbo", 104: "Max", 105: "Off", 106: "Custom", 108: "Max+", 110: "SmartPlan"}
+MOP_MODES = {200: "Off", 201: "Mild", 202: "Moderate", 203: "Intense", 204: "Custom", 207: "Deep+", 209: "SmartPlan"}
+ROUTE_MODES = {300: "Standard", 301: "Deep", 302: "Deep+", 303: "Fast"}
+CARPET_MODES = ["Avoid", "VibraRise", "Ignore", "Cross"]
+ROBOROCK_STATE_CODES = {
+    2: "Idle",
+    3: "Charging",
+    5: "Cleaning",
+    6: "Returning Dock",
+    8: "Charging",
+    10: "Paused",
+    11: "Spot Cleaning",
+    12: "Error",
+    15: "Docking",
+    17: "Zoned Cleaning",
+    18: "Segment Cleaning",
+    22: "Emptying Dust",
+    23: "Washing Mop",
+    26: "Going to Wash Mop",
+    29: "Mapping",
+}
 
 
 class RoborockAdapter(BaseApplianceAdapter):
@@ -167,13 +187,21 @@ class RoborockAdapter(BaseApplianceAdapter):
 
     def _normalize_device(self, native_id: str, raw: dict[str, Any]) -> ApplianceDevice:
         dps = raw.get("dps") or raw.get("status") or {}
-        state = self.normalize_state(
-            dps.get("state_name") or raw.get("state") or dps.get("121")
-        )
+        model_name = str(raw.get("productName") or raw.get("model") or "Roborock")
+        is_zeo = "zeo" in model_name.lower()
+        category = ApplianceCategory.LAUNDRY if is_zeo else ApplianceCategory.ROBOT_VACUUM
+
+        state_code = dps.get("121")
+        state_str = dps.get("state_name") or raw.get("state") or (ROBOROCK_STATE_CODES.get(int(state_code)) if isinstance(state_code, int) else state_code)
+        state = self.normalize_state(state_str)
+        program_phase = ROBOROCK_STATE_CODES.get(int(state_code)) if isinstance(state_code, int) else None
+
         fan_power = dps.get("102", dps.get("fan_power", 102))
         mop_mode = dps.get("202", dps.get("mop_mode", 201))
+        route_mode = dps.get("204", dps.get("water_box_mode"))
         suction_label = SUCTION_MODES.get(fan_power, str(fan_power))
         mop_label = MOP_MODES.get(mop_mode, str(mop_mode))
+        route_label = ROUTE_MODES.get(route_mode, str(route_mode)) if route_mode is not None else None
 
         consumables: list[ConsumableItem] = [
             self.build_consumable(
@@ -201,6 +229,13 @@ class RoborockAdapter(BaseApplianceAdapter):
                 True,
             ),
         ]
+        for d_key, c_key, c_label in (
+            ("strainer_pct", "strainer", "Filtre station"),
+            ("cleaning_brush_pct", "cleaning_brush", "Brosse de lavage station"),
+            ("dust_bag_pct", "dust_bag", "Sac à poussière"),
+        ):
+            if d_key in dps:
+                consumables.append(self.build_consumable(c_key, c_label, int(dps[d_key]), True))
 
         alerts: list[ApplianceAlert] = []
         error_code = dps.get("error_code") or dps.get("120")
@@ -213,6 +248,12 @@ class RoborockAdapter(BaseApplianceAdapter):
                 )
             )
 
+        bat = dps.get("122", dps.get("battery"))
+        clean_time = dps.get("clean_time")
+        clean_area = dps.get("clean_area")
+        cleaned_area_m2 = round(float(clean_area) / 1000000.0, 1) if isinstance(clean_area, (int, float)) and clean_area > 1000 else clean_area
+        child_lock_raw = dps.get("child_lock_status", dps.get("child_lock"))
+
         return ApplianceDevice(
             uid=self.make_uid(native_id),
             entry_id=self.entry_id,
@@ -220,28 +261,44 @@ class RoborockAdapter(BaseApplianceAdapter):
             brand=self.brand_key,
             brand_display=self.display_name,
             adapter=self.brand_key,
-            model=str(raw.get("productName") or raw.get("model") or "Roborock"),
+            model=model_name,
             name=str(raw.get("name") or f"Roborock {native_id}"),
-            category=ApplianceCategory.ROBOT_VACUUM,
+            category=category,
             room=raw.get("room"),
             connection_mode="local" if self._is_local else "cloud_rest",
             online=bool(raw.get("online", True)),
             state=state,
             program_name=suction_label,
+            program_phase=program_phase,
+            elapsed_seconds=int(clean_time) if clean_time is not None else None,
             supports_start_pause=True,
             supports_stop=True,
+            child_lock=bool(child_lock_raw) if child_lock_raw is not None else None,
             supported_programs=list(SUCTION_MODES.values()),
             supported_options={
+                "suction": list(SUCTION_MODES.values()),
                 "suction_mode": list(SUCTION_MODES.values()),
                 "mop_mode": list(MOP_MODES.values()),
+                "route_mode": list(ROUTE_MODES.values()),
+                "carpet_clean_mode": CARPET_MODES,
             },
             consumables=consumables,
             alerts=alerts,
             extra={
-                "battery_pct": dps.get("122", dps.get("battery")),
+                "battery": bat,
+                "battery_pct": bat,
+                "cleaned_area_m2": cleaned_area_m2,
                 "rooms": raw.get("rooms", []),
+                "suction": suction_label,
                 "suction_mode": suction_label,
                 "mop_mode": mop_label,
+                "route_mode": route_label,
+                "flexi_arm": dps.get("flexi_arm"),
+                "reactive_ai": dps.get("reactive_ai"),
+                "carpet_boost": dps.get("carpet_boost"),
+                "supports_auto_empty": True,
+                "supports_mop_wash": True,
+                "supports_mop_dry": True,
                 "dock": dps.get("dock", {}),
             },
         )
@@ -262,22 +319,50 @@ class RoborockAdapter(BaseApplianceAdapter):
             CMD_DOCK_WASH_MOP: ("app_start_wash", []),
             CMD_DOCK_DRY_MOP: ("app_start_dry", []),
         }
-        if command in rpc_map:
+        if command == CMD_START and (params.get("rooms") or params.get("segments")):
+            segments = params.get("segments") or params.get("rooms") or []
+            method_name, rpc_params = "app_segment_clean", [{"segments": segments}]
+        elif command in rpc_map:
             method_name, rpc_params = rpc_map[command]
         elif command == CMD_SET_PROGRAM:
             segments = params.get("segments") or params.get("rooms") or []
             method_name, rpc_params = "app_segment_clean", [{"segments": segments}]
+        elif command == CMD_SET_CHILD_LOCK:
+            method_name, rpc_params = "set_child_lock_status", [{"lock_status": 1 if params.get("enabled", True) else 0}]
         elif command == CMD_SET_OPTION:
-            if "suction_mode" in params:
+            if "option" in params:
+                opt = str(params["option"])
+                val = params.get("value")
+                rev_suction = {v.lower(): k for k, v in SUCTION_MODES.items()}
+                rev_mop = {v.lower(): k for k, v in MOP_MODES.items()}
+                rev_route = {v.lower(): k for k, v in ROUTE_MODES.items()}
+                if opt in ("suction", "suction_mode"):
+                    method_name, rpc_params = "set_custom_mode", [rev_suction.get(str(val).lower(), val)]
+                elif opt == "mop_mode":
+                    method_name, rpc_params = "set_water_box_custom_mode", [rev_mop.get(str(val).lower(), val)]
+                elif opt == "route_mode":
+                    method_name, rpc_params = "set_mop_mode", [rev_route.get(str(val).lower(), val)]
+                elif opt == "carpet_clean_mode":
+                    method_name, rpc_params = "set_carpet_clean_mode", [{"carpet_clean_mode": val}]
+                else:
+                    method_name, rpc_params = f"set_{opt}", [val]
+            elif "suction_mode" in params:
                 method_name, rpc_params = "set_custom_mode", [params["suction_mode"]]
             else:
                 method_name, rpc_params = "set_water_box_custom_mode", [
                     params.get("mop_mode", 201)
                 ]
         elif command == CMD_RESET_CONSUMABLE:
-            method_name, rpc_params = "reset_consumable", [
-                params.get("key", "main_brush_work_time")
-            ]
+            key = str(params.get("key", "main_brush_work_time"))
+            key_map = {
+                "main_brush": "main_brush_work_time",
+                "side_brush": "side_brush_work_time",
+                "filter": "filter_work_time",
+                "sensor_dirty": "sensor_dirty_time",
+                "strainer": "strainer_work_times",
+                "cleaning_brush": "cleaning_brush_work_times",
+            }
+            method_name, rpc_params = "reset_consumable", [key_map.get(key, key)]
         else:
             raise AdapterConnectionError(f"Unsupported Roborock command: {command}")
 

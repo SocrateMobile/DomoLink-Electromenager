@@ -263,6 +263,8 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     try {
       const payload = {
         type: "domolink_electromenager/command",
+        entry_id: appliance.entry_id,
+        appliance_id: appliance.uid,
         uid: appliance.uid,
         command,
       };
@@ -289,6 +291,8 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
       try {
         await this._hass.callWS({
           type: "domolink_electromenager/command",
+          entry_id: fridge.entry_id,
+          appliance_id: fridge.uid,
           uid: fridge.uid,
           command: "set_option",
           params: { option: "holiday", value: true },
@@ -1476,14 +1480,21 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
             </div>
           ` : ""}
 
-          ${Object.entries(options).map(([optKey, optVals]) => `
+          ${Object.entries(options).map(([optKey, optVals]) => {
+            const currentVal = optKey === "spin_speed"
+              ? app.spin_speed
+              : optKey === "dryness_level"
+                ? app.dryness_level
+                : app.extra?.[optKey];
+            return `
             <div class="field">
               <label>${esc(optKey)}</label>
               <select class="ctrl-option" data-opt="${esc(optKey)}">
-                ${(optVals || []).map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("")}
+                ${(optVals || []).map((v) => `<option value="${esc(v)}" ${String(currentVal ?? "") === String(v) ? "selected" : ""}>${esc(v)}</option>`).join("")}
               </select>
             </div>
-          `).join("")}
+          `;
+          }).join("")}
         </div>
         <div class="btn-row" style="margin-top:12px">
           ${programs.length > 0 ? `<button class="btn btn-primary" id="btn-apply-program">Appliquer programme</button>` : ""}
@@ -1496,10 +1507,12 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
 
   _renderModalTelemetry(app) {
     const extra = app.extra || {};
-    const zones = extra.zones;
+    const zones = extra.zones || extra.temperature_zones;
     const aq = extra.air_quality;
     const rooms = extra.rooms;
     const cc = extra.cooking_center;
+    const suctionVal = extra.suction || extra.suction_level || extra.suction_mode || extra.suction_speed;
+    const dockInfo = extra.dock;
 
     return `
       <div class="panel-box">
@@ -1512,18 +1525,38 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
           ${app.spin_speed ? `<div class="kv-item"><div class="kv-k">Essorage</div><div class="kv-v">${esc(app.spin_speed)}</div></div>` : ""}
           ${app.dryness_level ? `<div class="kv-item"><div class="kv-k">Séchage</div><div class="kv-v">${esc(app.dryness_level)}</div></div>` : ""}
           ${app.door_open !== null && app.door_open !== undefined ? `<div class="kv-item"><div class="kv-k">Porte</div><div class="kv-v">${app.door_open ? "Ouverte" : "Fermée"}</div></div>` : ""}
+          ${extra.core_temp !== undefined && extra.core_temp !== null ? `<div class="kv-item"><div class="kv-k">Sonde à cœur</div><div class="kv-v">${esc(extra.core_temp)}°C${extra.core_target_temp !== undefined && extra.core_target_temp !== null ? ` / ${esc(extra.core_target_temp)}°C` : ""}</div></div>` : ""}
+          ${extra.cleaned_area_m2 !== undefined && extra.cleaned_area_m2 !== null ? `<div class="kv-item"><div class="kv-k">Surface nettoyée</div><div class="kv-v">${esc(extra.cleaned_area_m2)} m²</div></div>` : ""}
+          ${suctionVal ? `<div class="kv-item"><div class="kv-k">Aspiration</div><div class="kv-v">${esc(suctionVal)}</div></div>` : ""}
+          ${extra.water_level ? `<div class="kv-item"><div class="kv-k">Débit d'eau</div><div class="kv-v">${esc(extra.water_level)}</div></div>` : ""}
         </div>
       </div>
 
-      ${zones ? `
+      ${zones && (!Array.isArray(zones) || zones.length > 0) ? `
         <div class="panel-box">
           <h4>Zones de température</h4>
           <div class="kv-grid">
-            ${(Array.isArray(zones) ? zones : Object.entries(zones).map(([name, val]) => ({ name, ...(typeof val === "object" ? val : { current_temp: val }) }))).map((z) => `
+            ${(Array.isArray(zones) ? zones : Object.entries(zones).map(([name, val]) => ({ name, ...(typeof val === "object" ? val : { current_temp: val }) }))).map((z) => {
+              const cur = z.current_temp ?? z.current ?? z.temp;
+              const tgt = z.target_temp ?? z.target;
+              const zName = z.name || z.label || (z.zone !== undefined ? `Zone ${Number(z.zone) + 1}` : "Zone");
+              return `
               <div class="kv-item">
-                <div class="kv-k">${esc(z.name || z.label || "Zone")}</div>
-                <div class="kv-v">${esc(z.current_temp ?? z.temp ?? "—")}°C ${z.target_temp !== undefined ? `<span style="font-size:0.75rem;color:#94a3b8">(cible ${esc(z.target_temp)}°C)</span>` : ""}</div>
+                <div class="kv-k">${esc(zName)}</div>
+                <div class="kv-v">${esc(cur ?? "—")}°C ${tgt !== undefined && tgt !== null ? `<span style="font-size:0.75rem;color:#94a3b8">(cible ${esc(tgt)}°C)</span>` : ""}</div>
               </div>
+            `;
+            }).join("")}
+          </div>
+        </div>
+      ` : ""}
+
+      ${dockInfo && typeof dockInfo === "object" && Object.keys(dockInfo).length > 0 ? `
+        <div class="panel-box">
+          <h4>Station d'accueil</h4>
+          <div class="kv-grid">
+            ${Object.entries(dockInfo).map(([k, v]) => `
+              <div class="kv-item"><div class="kv-k">${esc(k)}</div><div class="kv-v">${esc(typeof v === "boolean" ? (v ? "Oui" : "Non") : v)}</div></div>
             `).join("")}
           </div>
         </div>

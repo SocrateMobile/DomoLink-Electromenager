@@ -565,9 +565,18 @@ class MieleAdapter(BaseApplianceAdapter):
                 "ambient_light": ambient_light,
                 "ventilation_step": vent_step,
                 "temperature_zones": temp_zones,
+                "zones": [
+                    {
+                        "name": f"Zone {z['zone'] + 1}",
+                        "current_temp": z["current"],
+                        "target_temp": z["target"],
+                    }
+                    for z in temp_zones
+                ],
                 "core_temp": core_temp,
                 "core_target_temp": core_target_temp,
                 "plate_steps": plate_steps,
+                "battery": battery_pct,
                 "battery_pct": battery_pct,
                 "modes": modes_val,
                 "eco_feedback": eco,
@@ -629,14 +638,31 @@ class MieleAdapter(BaseApplianceAdapter):
             temp_val = float(params.get("temperature", params.get("temp", 0)))
             body = {"targetTemperature": [{"zone": zone, "value": temp_val}]}
         elif command == CMD_SET_DELAY_START:
-            delay_min = int(params.get("minutes", params.get("delay_minutes", 0)))
+            if "seconds" in params:
+                delay_min = max(0, int(params["seconds"]) // 60)
+            else:
+                delay_min = max(0, int(params.get("minutes", params.get("delay_minutes", 0))))
             body = {"startTime": [delay_min // 60, delay_min % 60]}
         elif cmd_upper in ("SUPERCOOL_ON", "SUPERCOOL_OFF"):
             body = {"modes": 2 if cmd_upper == "SUPERCOOL_ON" else 1}
         elif cmd_upper in ("SUPERFREEZE_ON", "SUPERFREEZE_OFF"):
             body = {"modes": 2 if cmd_upper == "SUPERFREEZE_ON" else 1}
         elif command == CMD_SET_OPTION or cmd_upper == "SET_MODE":
-            if "mode" in params or "modes" in params:
+            if "option" in params:
+                opt = str(params["option"])
+                val = params.get("value")
+                if opt in ("mode", "modes"):
+                    body = {"modes": int(val)}
+                elif opt == "holiday":
+                    body = {"modes": 2 if str(val).lower() in ("true", "1", "on") or val is True else 1}
+                elif opt == "ventilationStep":
+                    body = {"ventilationStep": int(val)}
+                elif opt in ("light", "ambientLight"):
+                    is_on_opt = str(val).lower() in ("on", "true", "1") or val is True
+                    body = {opt: 1 if is_on_opt else 2}
+                else:
+                    body = {opt: val}
+            elif "mode" in params or "modes" in params:
                 body = {"modes": int(params.get("modes", params.get("mode", 1)))}
             elif "ventilationStep" in params:
                 body = {"ventilationStep": int(params["ventilationStep"])}

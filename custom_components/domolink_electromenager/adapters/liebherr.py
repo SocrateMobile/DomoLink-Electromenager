@@ -8,6 +8,8 @@ import aiohttp
 from ..const import (
     CMD_POWER_OFF,
     CMD_POWER_ON,
+    CMD_RESET_CONSUMABLE,
+    CMD_SET_CHILD_LOCK,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_SET_TEMPERATURE,
@@ -19,7 +21,7 @@ from ..const import (
     CONF_USE_LOCAL,
     CONF_USERNAME,
 )
-from ..models import ApplianceAlert, ApplianceCategory, ApplianceDevice
+from ..models import ApplianceAlert, ApplianceCategory, ApplianceDevice, ConsumableItem
 from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 
 CLOUD_BASE_URL = "https://mobile-api.smartdevice.liebherr.com/v1"
@@ -29,10 +31,20 @@ LIEBHERR_MODES = (
     "SuperFrost",
     "HydroBreeze",
     "IceMaker",
+    "MaxIce",
+    "BioFreshPlus",
     "HolidayMode",
     "PartyMode",
     "NightMode",
     "SabbathMode",
+    "EnergySaver",
+    "BottleTimer",
+    "CleaningMode",
+    "VarioTemp",
+    "AutoDoor",
+    "PresentationLight",
+    "MoodLight",
+    "SmartGrid",
 )
 
 
@@ -185,7 +197,7 @@ class LiebherrAdapter(BaseApplianceAdapter):
         for ctrl in controls:
             ctrl_type = str(ctrl.get("type") or ctrl.get("zoneType") or "").lower()
             name = str(ctrl.get("name") or ctrl.get("zoneName") or ctrl_type or "Zone")
-            if any(k in ctrl_type for k in ("fridge", "biofresh", "freezer", "wine", "zone")) or "temperature" in ctrl or "currentTemp" in ctrl:
+            if any(k in ctrl_type for k in ("fridge", "biofresh", "freezer", "wine", "zone", "ice")) or "temperature" in ctrl or "currentTemp" in ctrl:
                 cur = ctrl.get("currentTemp", ctrl.get("temperature"))
                 tgt = ctrl.get("targetTemp", ctrl.get("target"))
                 z_min = ctrl.get("minTemp", ctrl.get("min"))
@@ -198,9 +210,10 @@ class LiebherrAdapter(BaseApplianceAdapter):
                     "target_temp": tgt,
                     "min_temp": z_min,
                     "max_temp": z_max,
+                    "humidity": ctrl.get("humidity") or ctrl.get("humidityLevel"),
                     "unit": ctrl.get("unit", "C"),
                 }
-                for m in ("SuperCool", "SuperFrost", "HydroBreeze", "IceMaker"):
+                for m in ("SuperCool", "SuperFrost", "HydroBreeze", "IceMaker", "BioFreshPlus", "MaxIce"):
                     if m in ctrl or m.lower() in ctrl:
                         val = ctrl.get(m, ctrl.get(m.lower()))
                         zone_info[m] = val
@@ -239,6 +252,26 @@ class LiebherrAdapter(BaseApplianceAdapter):
                     "tank_empty", "warning", "Réservoir d'eau vide (HydroBreeze/IceMaker)"
                 )
             )
+        if raw_alarms.get("powerFailure"):
+            alerts.append(self.build_alert("power_failure", "critical", "Coupure secteur détectée"))
+        if raw_alarms.get("filterReminder"):
+            alerts.append(self.build_alert("filter_reminder", "warning", "Remplacement du filtre requis"))
+        if raw_alarms.get("bottleTimerExpired"):
+            alerts.append(self.build_alert("bottle_timer", "info", "BottleTimer terminé"))
+
+        consumables: list[ConsumableItem] = []
+        raw_cons = raw.get("consumables") or {}
+        for c_src, c_key, c_label in (
+            ("FreshAirFilter", "fresh_air_filter", "Filtre charbon FreshAir"),
+            ("WaterFilter", "water_filter", "Filtre à eau InfinitySpring"),
+        ):
+            val = raw_cons.get(c_src, raw.get(c_src))
+            if val is not None:
+                consumables.append(self.build_consumable(c_key, c_label, int(val), resettable=True))
+
+        child_lock_raw = raw.get("displayLock", raw.get("DisplayLock", raw.get("childLock")))
+        child_lock = bool(child_lock_raw) if child_lock_raw is not None else None
+        humidity = raw.get("humidity") or raw.get("humidityLevel")
 
         active_modes = [k for k, v in modes.items() if v]
         state = "error" if any(a.severity == "critical" for a in alerts) else "running"
@@ -266,15 +299,20 @@ class LiebherrAdapter(BaseApplianceAdapter):
             max_temp=primary_max_temp,
             supports_power=True,
             is_on=not bool(modes.get("HolidayMode", False)),
+            child_lock=child_lock,
             door_open=door_open,
             supported_programs=["Normal", "Eco", *LIEBHERR_MODES],
             supported_options={
                 "mode": list(LIEBHERR_MODES),
+                "holiday": ["true", "false"],
             },
+            consumables=consumables,
             alerts=alerts,
             extra={
                 "zones": zones,
                 "modes": modes,
+                "humidity": humidity,
+                "auto_door": raw.get("autoDoorMode"),
             },
         )
 
@@ -295,13 +333,38 @@ class LiebherrAdapter(BaseApplianceAdapter):
             )
             return
 
-        if command in (CMD_SET_OPTION, CMD_SET_PROGRAM):
-            mode = params.get("option") or params.get("mode") or params.get("program")
-            value = params.get("value", True)
+        if command == CMD_SET_CHILD_LOCK:
             await self._request(
                 "POST",
                 f"/devices/{appliance_id}/modes",
-                {"mode": mode, "enabled": bool(value)},
+                {"mode": "DisplayLock", "enabled": bool(params.get("enabled", True))},
+            )
+            return
+
+        if command == CMD_RESET_CONSUMABLE:
+            await self._request(
+                "POST",
+                f"/devices/{appliance_id}/consumables/reset",
+                {"consumable": params.get("key", "fresh_air_filter")},
+            )
+            return
+
+        if command in (CMD_SET_OPTION, CMD_SET_PROGRAM):
+            mode = params.get("option") or params.get("mode") or params.get("program")
+            if str(mode).lower() == "holiday":
+                mode = "HolidayMode"
+            elif str(mode).lower() == "auto_door":
+                mode = "AutoDoor"
+            elif str(mode).lower() == "presentation_light":
+                mode = "PresentationLight"
+            elif str(mode).lower() == "bottle_timer":
+                mode = "BottleTimer"
+            val = params.get("value", True)
+            enabled = str(val).lower() in ("true", "1", "on", "open") or val is True
+            await self._request(
+                "POST",
+                f"/devices/{appliance_id}/modes",
+                {"mode": mode, "enabled": enabled},
             )
             return
 

@@ -12,6 +12,8 @@ from ..const import (
     CMD_POWER_ON,
     CMD_RESET_CONSUMABLE,
     CMD_SET_CHILD_LOCK,
+    CMD_SET_DELAY_START,
+    CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_SET_TEMPERATURE,
     CMD_START,
@@ -22,11 +24,11 @@ from ..const import (
     CONF_TOKEN,
     CONF_USERNAME,
 )
-from ..models import ApplianceCategory, ApplianceDevice, ConsumableItem
+from ..models import ApplianceAlert, ApplianceCategory, ApplianceDevice, ConsumableItem
 from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 
 WHR_API_EU = "https://prod-api.whrcloud.eu"
-WHR_API_US = "https://api.whr.com"
+WHR_API_US = "https://api.whrcloud.com"
 
 _WHR_CATEGORY_MAP: dict[str, ApplianceCategory] = {
     "washer": ApplianceCategory.LAUNDRY,
@@ -36,10 +38,21 @@ _WHR_CATEGORY_MAP: dict[str, ApplianceCategory] = {
     "oven": ApplianceCategory.COOKING,
     "microwave": ApplianceCategory.COOKING,
     "cooktop": ApplianceCategory.COOKING,
+    "hood": ApplianceCategory.COOKING,
     "refrigerator": ApplianceCategory.REFRIGERATION,
+    "freezer": ApplianceCategory.REFRIGERATION,
+    "winecooler": ApplianceCategory.REFRIGERATION,
     "airconditioner": ApplianceCategory.AIR_TREATMENT,
     "ac": ApplianceCategory.AIR_TREATMENT,
     "coffeemaker": ApplianceCategory.COFFEE,
+}
+
+_WHR_PROGRAMS_BY_CAT: dict[ApplianceCategory, list[str]] = {
+    ApplianceCategory.LAUNDRY: ["Normal", "HeavyDuty", "Towels", "QuickWash", "Delicates", "Sanitize"],
+    ApplianceCategory.DISHWASHER: ["Normal", "Heavy", "Sensor", "OneHourWash", "Overnight", "RinseOnly"],
+    ApplianceCategory.COOKING: ["Bake", "ConvectBake", "Broil", "KeepWarm", "AirFry", "Clean"],
+    ApplianceCategory.REFRIGERATION: ["Normal", "MaxCool", "MaxIce", "VacationMode"],
+    ApplianceCategory.AIR_TREATMENT: ["Cool", "Auto", "Dry", "FanOnly", "Eco"],
 }
 
 
@@ -227,26 +240,68 @@ class WhirlpoolAdapter(BaseApplianceAdapter):
             consumables.append(
                 self.build_consumable("ac_filter", "Filtre climatiseur", pct, resettable=True)
             )
+        wf = flat.get("WaterFilter_UsagePct") or flat.get("Refrigerator_WaterFilterStatus")
+        if wf is not None:
+            consumables.append(self.build_consumable("water_filter", "Filtre à eau", int(wf), resettable=True))
+        for idx in ("1", "2"):
+            bd = flat.get(f"BulkDispense{idx}_Level")
+            if bd is not None:
+                consumables.append(self.build_consumable(f"bulk_dispense_{idx}", f"Load & Go {idx}", int(bd)))
+
+        alerts: list[ApplianceAlert] = []
+        fault = flat.get("Sys_FaultCode") or flat.get("FaultCode")
+        if fault and str(fault) not in ("0", "none", "None", ""):
+            alerts.append(self.build_alert(f"whr_fault_{fault}", "critical", f"Défaut Whirlpool : {fault}"))
+
+        zones: list[dict[str, Any]] = []
+        for z_label, cur_k, tgt_k in (
+            ("Réfrigérateur", "Refrigerator_Temp", "Refrigerator_OpSetTemp"),
+            ("Congélateur", "Freezer_Temp", "Freezer_OpSetTemp"),
+            ("Cavité supérieure", "Cavity_Upper_Temp", "Cavity_Upper_OpSetTemp"),
+            ("Cavité inférieure", "Cavity_Lower_Temp", "Cavity_Lower_OpSetTemp"),
+        ):
+            cv = self._as_float(flat.get(cur_k))
+            tv = self._as_float(flat.get(tgt_k))
+            if cv is not None or tv is not None:
+                zones.append({"name": z_label, "current_temp": cv, "target_temp": tv})
 
         target_temp = self._as_float(
             flat.get("Cavity_OpSetTemp")
             or flat.get("Sys_OpSetTemp")
             or flat.get("AirConditioner_OpSetTargetTemp")
+            or flat.get("Refrigerator_OpSetTemp")
         )
         current_temp = self._as_float(
             flat.get("Cavity_Temp")
             or flat.get("AirConditioner_Temp")
+            or flat.get("Refrigerator_Temp")
         )
         rem_sec = self._as_int(
             flat.get("Sys_DisplaySetTimeRemaining")
             or flat.get("WashCavity_TimeRemaining")
         )
+        delay_sec = self._as_int(flat.get("Cavity_TimeStatusDelayTimeRemaining"))
+        core_temp = self._as_float(flat.get("MeatProbe_Temp"))
+        core_target = self._as_float(flat.get("MeatProbe_TargetTemp"))
+        humidity = self._as_float(flat.get("AirConditioner_Humidity"))
+        fan_speed = flat.get("AirConditioner_OpSetFanSpeed")
         power_raw = flat.get("Sys_OpStatus") or flat.get("Power")
         is_on = (
             str(power_raw).lower() not in ("0", "off", "standby")
             if power_raw is not None
             else None
         )
+
+        supported_options: dict[str, list[str]] = {}
+        if category == ApplianceCategory.LAUNDRY:
+            supported_options["spin_speed"] = ["Low", "Medium", "High", "Max"]
+            supported_options["dryness_level"] = ["Less", "Normal", "More"]
+        elif category == ApplianceCategory.REFRIGERATION:
+            supported_options["holiday"] = ["true", "false"]
+            supported_options["max_cool"] = ["true", "false"]
+            supported_options["max_ice"] = ["true", "false"]
+        elif category == ApplianceCategory.AIR_TREATMENT:
+            supported_options["fan_speed"] = ["Auto", "Low", "Medium", "High"]
 
         return ApplianceDevice(
             uid=self.make_uid(said),
@@ -263,21 +318,32 @@ class WhirlpoolAdapter(BaseApplianceAdapter):
             state=state,
             program_name=str(flat.get("WashCavity_Cycle") or flat.get("Cavity_Cycle") or "") or None,
             remaining_seconds=rem_sec,
+            delay_start_seconds=delay_sec,
             target_temp=target_temp,
             current_temp=current_temp,
             spin_speed=str(flat["WashCavity_SpinSpeed"]) if flat.get("WashCavity_SpinSpeed") else None,
+            dryness_level=str(flat["DryCavity_DrynessLevel"]) if flat.get("DryCavity_DrynessLevel") else None,
             supports_power=True,
             is_on=is_on,
             supports_start_pause=True,
             supports_stop=True,
+            supports_delay_start=category in (ApplianceCategory.LAUNDRY, ApplianceCategory.DISHWASHER, ApplianceCategory.COOKING),
             child_lock=child_lock,
             door_open=str(flat.get("Sys_DoorOpen", "0")) in ("1", "true", "True")
             if "Sys_DoorOpen" in flat
             else None,
+            supported_programs=list(_WHR_PROGRAMS_BY_CAT.get(category, [])),
+            supported_options=supported_options,
             consumables=consumables,
+            alerts=alerts,
             extra={
                 "handoff_compatibility": handoff,
                 "local_kitchen_timer": kitchen_timer,
+                "zones": zones,
+                "core_temp": core_temp,
+                "core_target_temp": core_target,
+                "humidity": humidity,
+                "speed_pct": fan_speed,
                 "attributes": flat,
             },
         )
@@ -339,8 +405,28 @@ class WhirlpoolAdapter(BaseApplianceAdapter):
             body = {"Cavity_OpSetTemp": str(params.get("temperature"))}
         elif command == CMD_SET_PROGRAM:
             body = {"WashCavity_Cycle": str(params.get("program"))}
+        elif command == CMD_SET_DELAY_START:
+            secs = int(params["seconds"]) if "seconds" in params else int(params.get("minutes", 0)) * 60
+            body = {"Cavity_TimeSetDelayTime": str(secs)}
+        elif command == CMD_SET_OPTION:
+            opt = str(params.get("option", ""))
+            val = params.get("value")
+            is_true = str(val).lower() in ("true", "1", "on") or val is True
+            opt_map = {
+                "holiday": ("Refrigerator_VacationMode", "1" if is_true else "0"),
+                "max_cool": ("Refrigerator_MaxCool", "1" if is_true else "0"),
+                "max_ice": ("IceMaker_MaxIce", "1" if is_true else "0"),
+                "spin_speed": ("WashCavity_SpinSpeed", str(val)),
+                "dryness_level": ("DryCavity_DrynessLevel", str(val)),
+                "fan_speed": ("AirConditioner_OpSetFanSpeed", str(val)),
+                "extra_rinse": ("WashCavity_ExtraRinse", "1" if is_true else "0"),
+                "steam": ("Cavity_CycleSetSteamEnable", "1" if is_true else "0"),
+            }
+            k, v = opt_map.get(opt, (opt or "option", str(val)))
+            body = {k: v}
         elif command == CMD_RESET_CONSUMABLE:
-            body = {"AirConditioner_FilterStatus": "100"}
+            key = str(params.get("key", "ac_filter"))
+            body = {"WaterFilter_UsagePct": "100"} if "water" in key else {"AirConditioner_FilterStatus": "100"}
         else:
             raise ValueError(f"Unsupported Whirlpool command: {command}")
 

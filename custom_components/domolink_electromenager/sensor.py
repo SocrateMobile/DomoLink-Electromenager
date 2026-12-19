@@ -133,8 +133,15 @@ SENSOR_DESCRIPTIONS: tuple[DomoLinkSensorDescription, ...] = (
         device_class=SensorDeviceClass.BATTERY,
         native_unit_of_measurement=PERCENTAGE,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda d: d.extra.get("battery"),
-        exists_fn=lambda d: d.extra.get("battery") is not None,
+        value_fn=lambda d: (
+            d.extra.get("battery")
+            if d.extra.get("battery") is not None
+            else d.extra.get("battery_pct")
+        ),
+        exists_fn=lambda d: (
+            d.extra.get("battery") is not None
+            or d.extra.get("battery_pct") is not None
+        ),
     ),
     DomoLinkSensorDescription(
         key="pm25",
@@ -142,8 +149,22 @@ SENSOR_DESCRIPTIONS: tuple[DomoLinkSensorDescription, ...] = (
         device_class=SensorDeviceClass.PM25,
         native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda d: d.extra.get("pm25"),
-        exists_fn=lambda d: d.extra.get("pm25") is not None,
+        value_fn=lambda d: (
+            d.extra.get("pm25")
+            if d.extra.get("pm25") is not None
+            else (
+                d.extra.get("air_quality", {}).get("pm25")
+                if isinstance(d.extra.get("air_quality"), dict)
+                else None
+            )
+        ),
+        exists_fn=lambda d: (
+            d.extra.get("pm25") is not None
+            or (
+                isinstance(d.extra.get("air_quality"), dict)
+                and d.extra["air_quality"].get("pm25") is not None
+            )
+        ),
     ),
     DomoLinkSensorDescription(
         key="humidity",
@@ -151,8 +172,65 @@ SENSOR_DESCRIPTIONS: tuple[DomoLinkSensorDescription, ...] = (
         device_class=SensorDeviceClass.HUMIDITY,
         native_unit_of_measurement=PERCENTAGE,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda d: d.extra.get("humidity"),
-        exists_fn=lambda d: d.extra.get("humidity") is not None,
+        value_fn=lambda d: (
+            d.extra.get("humidity")
+            if d.extra.get("humidity") is not None
+            else (
+                d.extra.get("air_quality", {}).get("humidity")
+                if isinstance(d.extra.get("air_quality"), dict)
+                else None
+            )
+        ),
+        exists_fn=lambda d: (
+            d.extra.get("humidity") is not None
+            or (
+                isinstance(d.extra.get("air_quality"), dict)
+                and d.extra["air_quality"].get("humidity") is not None
+            )
+        ),
+    ),
+    DomoLinkSensorDescription(
+        key="core_temperature",
+        name="Température sonde",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda d: d.extra.get("core_temp"),
+        exists_fn=lambda d: d.extra.get("core_temp") is not None,
+    ),
+    DomoLinkSensorDescription(
+        key="aqi",
+        name="Qualité de l'air (AQI)",
+        device_class=SensorDeviceClass.AQI,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda d: (
+            d.extra.get("air_quality", {}).get("aqi")
+            if isinstance(d.extra.get("air_quality"), dict)
+            else None
+        ),
+        exists_fn=lambda d: (
+            isinstance(d.extra.get("air_quality"), dict)
+            and d.extra["air_quality"].get("aqi") is not None
+        ),
+    ),
+    DomoLinkSensorDescription(
+        key="cleaned_area",
+        name="Surface nettoyée",
+        icon="mdi:texture-box",
+        native_unit_of_measurement="m²",
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda d: d.extra.get("cleaned_area_m2"),
+        exists_fn=lambda d: d.extra.get("cleaned_area_m2") is not None,
+    ),
+    DomoLinkSensorDescription(
+        key="delay_start",
+        name="Départ différé",
+        icon="mdi:timer-cog-outline",
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement=UnitOfTime.SECONDS,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda d: d.delay_start_seconds,
+        exists_fn=lambda d: d.delay_start_seconds is not None,
     ),
 )
 
