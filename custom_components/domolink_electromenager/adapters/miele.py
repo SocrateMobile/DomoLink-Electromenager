@@ -93,7 +93,11 @@ class MieleAdapter(BaseApplianceAdapter):
             if not host.startswith("http"):
                 host = f"http://{host}"
             return f"{host}/v1"
-        if self.config.get(CONF_CLIENT_ID) and self.config.get(CONF_CLIENT_SECRET):
+        if (
+            self.config.get(CONF_CLIENT_ID)
+            or self.config.get(CONF_CLIENT_SECRET)
+            or self.config.get(CONF_TOKEN)
+        ):
             return MIELE_THIRD_PARTY_API_BASE
         return MIELE_API_BASE
 
