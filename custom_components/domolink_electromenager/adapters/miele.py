@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 import secrets
 from typing import Any
+
+_LOGGER = logging.getLogger(__name__)
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
@@ -213,6 +217,47 @@ class MieleAdapter(BaseApplianceAdapter):
                         raise AdapterAuthError("Miele 3rd Party credentials rejected")
                     location = auth_resp.headers.get("Location", "")
                     code = parse_qs(urlparse(location).query).get("code", [None])[0]
+                    if not code and auth_resp.status == 200:
+                        body = await auth_resp.text()
+                        # Check for authorization code embedded in JS redirect or meta refresh
+                        m_code = re.search(r"[?&]code=([A-Za-z0-9._~-]+)", body)
+                        if m_code:
+                            code = m_code.group(1)
+                        elif "<form" in body.lower():
+                            # Submit OAuth2 consent/grant form if Miele returned a confirmation step
+                            action_m = re.search(r'<form[^>]*action=["\']([^"\']+)["\']', body, re.IGNORECASE)
+                            action_path = action_m.group(1) if action_m else "/oauth/auth"
+                            action_url = (
+                                action_path
+                                if action_path.startswith("http")
+                                else f"https://api.mcs3.miele.com{action_path}"
+                            )
+                            consent_data: dict[str, str] = {}
+                            for inp_m in re.finditer(
+                                r'<input[^>]*name=["\']([^"\']+)["\'][^>]*value=["\']([^"\']*)["\']',
+                                body,
+                                re.IGNORECASE,
+                            ):
+                                consent_data[inp_m.group(1)] = inp_m.group(2)
+                            if consent_data:
+                                async with self.session.request(
+                                    "POST",
+                                    action_url,
+                                    data=consent_data,
+                                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                                    allow_redirects=False,
+                                ) as consent_resp:
+                                    c_loc = consent_resp.headers.get("Location", "")
+                                    code = parse_qs(urlparse(c_loc).query).get("code", [None])[0]
+                        if not code:
+                            title_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
+                            forms = re.findall(r"<form[^>]*>", body, re.IGNORECASE)
+                            _LOGGER.warning(
+                                "Miele OAuth2 HTTP 200 without code (title=%r, forms=%r, snippet=%r)",
+                                title_m.group(1).strip() if title_m else "",
+                                forms,
+                                re.sub(r"\s+", " ", body)[:300],
+                            )
                     if not code:
                         raise AdapterAuthError(
                             f"Miele OAuth2 auth did not return an authorization code (HTTP {auth_resp.status})"
