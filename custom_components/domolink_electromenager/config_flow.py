@@ -232,9 +232,11 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
             adapter = create_adapter(self._brand, session, config, "config_flow")
             try:
                 updated_fields = await adapter.async_authenticate()
-            except AdapterAuthError:
+            except AdapterAuthError as err:
+                _LOGGER.warning("Authentication failed for %s: %s", self._brand, err)
                 errors["base"] = "invalid_auth"
-            except AdapterConnectionError:
+            except AdapterConnectionError as err:
+                _LOGGER.warning("Connection error for %s: %s", self._brand, err)
                 errors["base"] = "cannot_connect"
             except Exception:  # pragma: no cover - defensive
                 _LOGGER.exception("Unexpected error authenticating %s", self._brand)

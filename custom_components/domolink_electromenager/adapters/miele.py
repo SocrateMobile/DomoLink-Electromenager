@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -183,6 +184,11 @@ class MieleAdapter(BaseApplianceAdapter):
         if client_id and client_secret and username and password and not self.config.get(CONF_TOKEN):
             region = str(self.config.get(CONF_REGION) or "fr-FR")
             vg = "fr-FR" if region.lower() == "eu" else region
+            oauth_state = secrets.token_hex(8)
+            login_referer = (
+                f"https://api.mcs3.miele.com/thirdparty/login?client_id={client_id}"
+                f"&response_type=code&redirect_uri={MIELE_REDIRECT_URI}&state={oauth_state}"
+            )
             try:
                 async with self.session.request(
                     "POST",
@@ -192,10 +198,15 @@ class MieleAdapter(BaseApplianceAdapter):
                         "password": password,
                         "response_type": "code",
                         "redirect_uri": MIELE_REDIRECT_URI,
+                        "state": oauth_state,
                         "client_id": client_id,
                         "vgInformationSelector": vg,
                     },
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Origin": "https://api.mcs3.miele.com",
+                        "Referer": login_referer,
+                    },
                     allow_redirects=False,
                 ) as auth_resp:
                     if auth_resp.status in (401, 403):
