@@ -752,3 +752,66 @@ def test_lg_thinq_profile_and_types() -> None:
 
     asyncio.run(adapter.async_execute_command("LG-1", CMD_POWER_ON))
     assert session.calls[-1]["json"]["dataKey"] == "power"
+
+
+def test_miele_extended_capabilities_and_commands() -> None:
+    from custom_components.domolink_electromenager.const import (
+        CMD_SET_DELAY_START,
+        CMD_SET_PROGRAM,
+        CMD_SET_TEMPERATURE,
+    )
+
+    session = _MockSession(
+        [
+            (
+                "https://api.mcs3.miele.com/v1/devices?language=fr",
+                _MockResponse(
+                    200,
+                    {
+                        "MIELE-FRIDGE": {
+                            "ident": {"deviceName": "Réfrigérateur", "type": {"value_raw": 21, "value_localized": "Réfrigérateur-congélateur"}},
+                            "state": {
+                                "status": {"value_raw": 5},
+                                "temperature": [{"value_raw": 400}, {"value_raw": -1800}],
+                                "targetTemperature": [{"value_raw": 400}, {"value_raw": -1800}],
+                                "modes": [1],
+                            },
+                        }
+                    },
+                ),
+            ),
+            (
+                "https://api.mcs3.miele.com/v1/devices/MIELE-FRIDGE/programs?language=fr",
+                _MockResponse(200, [{"programId": 28, "program": "SuperFroid"}]),
+            ),
+            (
+                "https://api.mcs3.miele.com/v1/devices/MIELE-FRIDGE/actions",
+                _MockResponse(200, {"modes": [1, 2], "light": [1, 2]}),
+            ),
+            ("https://api.mcs3.miele.com/v1/devices/MIELE-FRIDGE/actions", _MockResponse(204, {})),
+            ("https://api.mcs3.miele.com/v1/devices/MIELE-FRIDGE/actions", _MockResponse(204, {})),
+            ("https://api.mcs3.miele.com/v1/devices/MIELE-FRIDGE/actions", _MockResponse(204, {})),
+            ("https://api.mcs3.miele.com/v1/devices/MIELE-FRIDGE/programs", _MockResponse(204, {})),
+        ]
+    )
+    adapter = MieleAdapter(session, {"token": "FR_tok"}, "e_miele")
+    devices = asyncio.run(adapter.async_fetch_appliances())
+    assert len(devices) == 1
+    d = devices[0]
+    assert d.category == ApplianceCategory.REFRIGERATION
+    assert len(d.extra["temperature_zones"]) == 2
+    assert d.extra["temperature_zones"][1]["current"] == -18.0
+    assert d.supported_programs == ["SuperFroid"]
+    assert d.supported_options["light"] == ["on", "off"]
+
+    asyncio.run(adapter.async_execute_command("MIELE-FRIDGE", CMD_SET_TEMPERATURE, {"zone": 1, "temperature": -20}))
+    assert session.calls[-1]["json"] == {"targetTemperature": [{"zone": 1, "value": -20.0}]}
+
+    asyncio.run(adapter.async_execute_command("MIELE-FRIDGE", CMD_SET_DELAY_START, {"minutes": 90}))
+    assert session.calls[-1]["json"] == {"startTime": [1, 30]}
+
+    asyncio.run(adapter.async_execute_command("MIELE-FRIDGE", "SET_VENTILATION", {"speed": 3}))
+    assert session.calls[-1]["json"] == {"ventilationStep": 3}
+
+    asyncio.run(adapter.async_execute_command("MIELE-FRIDGE", CMD_SET_PROGRAM, {"program": "SuperFroid"}))
+    assert session.calls[-1]["json"] == {"programId": 28}

@@ -16,7 +16,10 @@ from ..const import (
     CMD_PAUSE,
     CMD_POWER_OFF,
     CMD_POWER_ON,
+    CMD_SET_DELAY_START,
+    CMD_SET_OPTION,
     CMD_SET_PROGRAM,
+    CMD_SET_TEMPERATURE,
     CMD_START,
     CMD_STOP,
     CONF_CLIENT_ID,
@@ -75,8 +78,14 @@ _TYPE_MAP: dict[int, ApplianceCategory] = {
     19: ApplianceCategory.REFRIGERATION, # Fridge
     20: ApplianceCategory.REFRIGERATION, # Freezer
     21: ApplianceCategory.REFRIGERATION, # Fridge/freezer
-    24: ApplianceCategory.LAUNDRY,      # Washer-dryer
+    23: ApplianceCategory.ROBOT_VACUUM,  # Robot vacuum (Scout)
+    24: ApplianceCategory.LAUNDRY,       # Washer-dryer
+    27: ApplianceCategory.COOKING,       # Dialog oven
     32: ApplianceCategory.REFRIGERATION, # Wine unit
+    33: ApplianceCategory.REFRIGERATION, # Wine conditioning unit
+    34: ApplianceCategory.REFRIGERATION, # Wine storage unit
+    45: ApplianceCategory.COOKING,       # Hob with integrated extractor
+    68: ApplianceCategory.COOKING,       # Steam oven with microwave
 }
 
 
@@ -86,6 +95,10 @@ class MieleAdapter(BaseApplianceAdapter):
     brand_key = "miele"
     display_name = "Miele"
     supports_local = True
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._program_maps: dict[str, dict[str, int | str]] = {}
 
     def _base_url(self) -> str:
         if self.config.get(CONF_USE_LOCAL) and self.config.get(CONF_HOST):
@@ -324,18 +337,45 @@ class MieleAdapter(BaseApplianceAdapter):
         return None
 
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
-        payload = await self._request("GET", "/devices")
+        payload = await self._request("GET", "/devices?language=fr")
         devices: list[ApplianceDevice] = []
         for device_id, raw in payload.items():
             if not isinstance(raw, dict):
                 continue
-            devices.append(self.normalize_appliance(str(device_id), raw))
+            did = str(device_id)
+            programs_raw: list[dict[str, Any]] = []
+            actions_raw: dict[str, Any] = {}
+            try:
+                progs = await self._request("GET", f"/devices/{did}/programs?language=fr")
+                if isinstance(progs, list):
+                    programs_raw = progs
+                elif isinstance(progs, dict) and isinstance(progs.get("devices"), list):
+                    programs_raw = progs["devices"]
+            except Exception:
+                pass
+            try:
+                acts = await self._request("GET", f"/devices/{did}/actions")
+                if isinstance(acts, dict):
+                    actions_raw = acts
+            except Exception:
+                pass
+            devices.append(
+                self.normalize_appliance(
+                    did,
+                    raw,
+                    programs_raw=programs_raw,
+                    actions_raw=actions_raw,
+                )
+            )
         return devices
 
     def normalize_appliance(
         self,
         device_id: str,
         raw: dict[str, Any],
+        *,
+        programs_raw: list[dict[str, Any]] | None = None,
+        actions_raw: dict[str, Any] | None = None,
     ) -> ApplianceDevice:
         ident = raw.get("ident", {})
         type_info = ident.get("type", {})
@@ -373,6 +413,55 @@ class MieleAdapter(BaseApplianceAdapter):
 
         target_temp = self._decode_miele_temp(state_block.get("targetTemperature"))
         current_temp = self._decode_miele_temp(state_block.get("temperature"))
+
+        # Multi-zone temperatures (fridge, freezer, wine cooler)
+        temp_zones: list[dict[str, Any]] = []
+        raw_cur_temps = state_block.get("temperature") or []
+        raw_tgt_temps = state_block.get("targetTemperature") or []
+        max_zones = max(
+            len(raw_cur_temps) if isinstance(raw_cur_temps, list) else 0,
+            len(raw_tgt_temps) if isinstance(raw_tgt_temps, list) else 0,
+        )
+        for z_idx in range(max_zones):
+            c_val = self._decode_miele_temp(raw_cur_temps[z_idx:z_idx + 1]) if isinstance(raw_cur_temps, list) else None
+            t_val = self._decode_miele_temp(raw_tgt_temps[z_idx:z_idx + 1]) if isinstance(raw_tgt_temps, list) else None
+            if c_val is not None or t_val is not None:
+                temp_zones.append({"zone": z_idx, "current": c_val, "target": t_val})
+
+        core_temp = self._decode_miele_temp(state_block.get("coreTemperature"))
+        core_target_temp = self._decode_miele_temp(state_block.get("coreTargetTemperature"))
+        vent_step = state_block.get("ventilationStep", {}).get("value_raw") if isinstance(state_block.get("ventilationStep"), dict) else None
+        ambient_light = state_block.get("ambientLight")
+        plate_steps = state_block.get("plateStep")
+        battery_pct = state_block.get("batteryLevel")
+        modes_val = state_block.get("modes")
+
+        # Programs & actions discovery
+        supported_programs: list[str] = []
+        program_map: dict[str, int | str] = {}
+        for p in programs_raw or []:
+            if not isinstance(p, dict):
+                continue
+            pid = p.get("programId")
+            pname = str(p.get("program") or p.get("name") or pid or "").strip()
+            if pname:
+                supported_programs.append(pname)
+                if pid is not None:
+                    program_map[pname] = pid
+                    program_map[str(pid)] = pid
+        if program_map:
+            self._program_maps[device_id] = program_map
+
+        supported_options: dict[str, list[str]] = {}
+        if isinstance(actions_raw, dict):
+            if isinstance(actions_raw.get("modes"), list):
+                supported_options["modes"] = [str(m) for m in actions_raw["modes"]]
+            if isinstance(actions_raw.get("ventilationStep"), list):
+                supported_options["ventilationStep"] = [str(v) for v in actions_raw["ventilationStep"]]
+            if actions_raw.get("light"):
+                supported_options["light"] = ["on", "off"]
+            if actions_raw.get("ambientLight"):
+                supported_options["ambientLight"] = ["on", "off"]
 
         spin_raw = state_block.get("spinningSpeed", {}).get("value_raw")
         spin_speed = f"{spin_raw} rpm" if isinstance(spin_raw, int) and spin_raw > 0 else None
@@ -461,8 +550,11 @@ class MieleAdapter(BaseApplianceAdapter):
             is_on=is_on,
             supports_start_pause=True,
             supports_stop=True,
+            supports_delay_start=True,
             remote_start_ready=remote_start_ready,
             door_open=state_block.get("signalDoor"),
+            supported_programs=supported_programs,
+            supported_options=supported_options,
             energy_kwh_cycle=float(energy_kwh) if energy_kwh is not None else None,
             water_l_cycle=float(water_l) if water_l is not None else None,
             consumables=consumables,
@@ -470,7 +562,17 @@ class MieleAdapter(BaseApplianceAdapter):
             extra={
                 "anti_crease": anti_crease,
                 "light": light_val,
+                "ambient_light": ambient_light,
+                "ventilation_step": vent_step,
+                "temperature_zones": temp_zones,
+                "core_temp": core_temp,
+                "core_target_temp": core_target_temp,
+                "plate_steps": plate_steps,
+                "battery_pct": battery_pct,
+                "modes": modes_val,
                 "eco_feedback": eco,
+                "program_map": program_map,
+                "available_actions": actions_raw or {},
             },
         )
 
@@ -518,13 +620,47 @@ class MieleAdapter(BaseApplianceAdapter):
             body = {"powerOff": True}
         elif cmd_upper in ("LIGHT_ON", "LIGHT_OFF"):
             body = {"light": 1 if cmd_upper == "LIGHT_ON" else 2}
+        elif cmd_upper in ("AMBIENT_LIGHT_ON", "AMBIENT_LIGHT_OFF"):
+            body = {"ambientLight": 1 if cmd_upper == "AMBIENT_LIGHT_ON" else 2}
+        elif cmd_upper in ("SET_VENTILATION", "SET_FAN_SPEED"):
+            body = {"ventilationStep": int(params.get("speed", params.get("step", 1)))}
+        elif command == CMD_SET_TEMPERATURE or cmd_upper in ("SET_TEMP", "SET_TARGET_TEMP"):
+            zone = int(params.get("zone", 0))
+            temp_val = float(params.get("temperature", params.get("temp", 0)))
+            body = {"targetTemperature": [{"zone": zone, "value": temp_val}]}
+        elif command == CMD_SET_DELAY_START:
+            delay_min = int(params.get("minutes", params.get("delay_minutes", 0)))
+            body = {"startTime": [delay_min // 60, delay_min % 60]}
+        elif cmd_upper in ("SUPERCOOL_ON", "SUPERCOOL_OFF"):
+            body = {"modes": 2 if cmd_upper == "SUPERCOOL_ON" else 1}
+        elif cmd_upper in ("SUPERFREEZE_ON", "SUPERFREEZE_OFF"):
+            body = {"modes": 2 if cmd_upper == "SUPERFREEZE_ON" else 1}
+        elif command == CMD_SET_OPTION or cmd_upper == "SET_MODE":
+            if "mode" in params or "modes" in params:
+                body = {"modes": int(params.get("modes", params.get("mode", 1)))}
+            elif "ventilationStep" in params:
+                body = {"ventilationStep": int(params["ventilationStep"])}
+            elif "light" in params:
+                body = {"light": 1 if params["light"] else 2}
+            elif "ambientLight" in params:
+                body = {"ambientLight": 1 if params["ambientLight"] else 2}
+            else:
+                body = dict(params)
+        elif cmd_upper == "SET_DEVICE_NAME":
+            body = {"deviceName": str(params.get("name", ""))}
         elif cmd_upper == "REMOTE_START_ACTIVATE":
             body = {"processAction": 1}
         elif command == CMD_SET_PROGRAM:
+            raw_prog = params.get("program")
+            prog_map = self._program_maps.get(appliance_id, {})
+            resolved_pid = prog_map.get(str(raw_prog), raw_prog)
+            prog_body: dict[str, Any] = {"programId": resolved_pid}
+            if isinstance(params.get("options"), dict):
+                prog_body.update(params["options"])
             await self._request(
                 "PUT",
                 f"/devices/{appliance_id}/programs",
-                json_body={"programId": params.get("program")},
+                json_body=prog_body,
             )
             return
         else:
