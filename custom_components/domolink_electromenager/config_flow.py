@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import urlparse
 
 import voluptuous as vol
 
@@ -94,6 +95,19 @@ def _build_auth_schema(brand: str, defaults: dict[str, Any] | None = None) -> vo
     return vol.Schema(fields)
 
 
+def _normalize_host(host: str | None) -> str:
+    """Normalize an IP, hostname, or URL to a lowercase host without scheme/port."""
+    raw = str(host or "").strip().lower()
+    if not raw:
+        return ""
+    if "://" in raw:
+        parsed = urlparse(raw)
+        return (parsed.hostname or "").lower()
+    if raw.count(":") == 1:
+        raw = raw.split(":", 1)[0]
+    return raw.rstrip("/")
+
+
 def _extract_account_or_host(user_input: dict[str, Any]) -> str:
     """Derive a stable identifier for unique_id and entry title."""
     for key in (CONF_USERNAME, CONF_HOST):
@@ -116,6 +130,28 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
         self._brand: str | None = None
         self._prefill: dict[str, Any] = {}
         self._discovered: list[Any] = []
+
+    def _is_brand_or_host_configured(self, brand: str, host: str) -> bool:
+        """Return True if this host or a cloud account for this brand is already configured."""
+        norm_host = _normalize_host(host)
+        if not hasattr(self, "_async_current_entries"):
+            return False
+        try:
+            current_entries = self._async_current_entries(include_ignore=False)
+        except TypeError:
+            current_entries = self._async_current_entries()
+        for entry in current_entries:
+            data = getattr(entry, "data", None) or {}
+            if data.get(CONF_BRAND) != brand:
+                continue
+            entry_host = _normalize_host(data.get(CONF_HOST))
+            # Exact host match (even when unique_id was derived from username/token)
+            if norm_host and entry_host and entry_host == norm_host:
+                return True
+            # Cloud / account-level entry for this brand already covers all its LAN devices
+            if not data.get(CONF_USE_LOCAL) or not entry_host:
+                return True
+        return False
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -164,7 +200,11 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
             }
             return await self.async_step_auth()
 
-        self._discovered = await async_discover_local_appliances(self.hass)
+        self._discovered = [
+            dev
+            for dev in await async_discover_local_appliances(self.hass)
+            if not self._is_brand_or_host_configured(dev.brand, dev.host)
+        ]
         if self._discovered:
             options = {str(i): dev.label for i, dev in enumerate(self._discovered)}
             options["__manual__"] = "➕ Ajouter manuellement une autre marque"
@@ -201,16 +241,20 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
         name = str(getattr(discovery_info, "name", "") or "")
         props = getattr(discovery_info, "properties", None)
         brand = infer_brand_from_zeroconf(stype, name, props)
-        if not brand or brand not in BRANDS or not host:
+        norm_host = _normalize_host(host)
+        if not brand or brand not in BRANDS or not norm_host:
             return self.async_abort(reason="not_supported")
 
-        await self.async_set_unique_id(f"{brand}_{host.lower()}")
+        await self.async_set_unique_id(f"{brand}_{norm_host}")
         self._abort_if_unique_id_configured()
 
+        if self._is_brand_or_host_configured(brand, norm_host):
+            return self.async_abort(reason="already_configured")
+
         self._brand = brand
-        self._prefill = {CONF_HOST: host, CONF_USE_LOCAL: True}
+        self._prefill = {CONF_HOST: norm_host, CONF_USE_LOCAL: True}
         self.context["title_placeholders"] = {
-            "name": f"{BRANDS[brand]['short']} ({host})"
+            "name": f"{BRANDS[brand]['short']} ({norm_host})"
         }
         return await self.async_step_auth()
 

@@ -151,11 +151,17 @@ def _install_ha_mocks() -> dict[str, Any]:
         def async_create_entry(self, **kwargs: Any) -> dict[str, Any]:
             return {"type": "create_entry", **kwargs}
 
+        def async_abort(self, *, reason: str, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "abort", "reason": reason, **kwargs}
+
         async def async_set_unique_id(self, unique_id: str) -> None:
             self._unique_id = unique_id
 
         def _abort_if_unique_id_configured(self) -> None:
             pass
+
+        def _async_current_entries(self, include_ignore: bool | None = None) -> list[Any]:
+            return list(getattr(self, "_mock_entries", []))
 
     class OptionsFlow:
         def async_show_form(self, **kwargs: Any) -> dict[str, Any]:
@@ -767,5 +773,106 @@ def test_ws_command_uid_only_and_new_sensors_vacuum() -> None:
         adapter.async_execute_command.assert_awaited_with(
             "rr1", "set_option", {"option": "suction_mode", "value": "Max"}
         )
+
+    asyncio.run(_run())
+
+
+def test_zeroconf_and_scan_ignore_already_configured_devices(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Zeroconf and local scan skip devices already covered by a cloud account or matching host."""
+    from custom_components.domolink_electromenager.config_flow import (
+        DomoLinkElectroConfigFlow,
+    )
+    from custom_components.domolink_electromenager.const import (
+        CONF_HOST,
+        CONF_USE_LOCAL,
+        CONF_USERNAME,
+    )
+    from custom_components.domolink_electromenager.discovery import DiscoveredAppliance
+
+    async def _run() -> None:
+        @dataclass
+        class _DiscoveryInfo:
+            host: str
+            type: str
+            name: str = ""
+            properties: dict[str, Any] | None = None
+
+        # 1. Existing Miele cloud entry (no host, use_local=False) -> Zeroconf for Miele IP aborts
+        flow = DomoLinkElectroConfigFlow()
+        flow.context = {}
+        flow._mock_entries = [
+            ConfigEntry(
+                entry_id="e_miele_cloud",
+                data={
+                    CONF_BRAND: "miele",
+                    CONF_USERNAME: "user@example.com",
+                    CONF_USE_LOCAL: False,
+                },
+            )
+        ]
+        res = await flow.async_step_zeroconf(
+            _DiscoveryInfo(host="192.168.1.212", type="_mieleathome._tcp.local.")
+        )
+        assert res["type"] == "abort"
+        assert res["reason"] == "already_configured"
+
+        # 2. Existing Miele local entry with URL-formatted host + username -> same IP aborts
+        flow2 = DomoLinkElectroConfigFlow()
+        flow2.context = {}
+        flow2._mock_entries = [
+            ConfigEntry(
+                entry_id="e_miele_local",
+                data={
+                    CONF_BRAND: "miele",
+                    CONF_USERNAME: "user@example.com",
+                    CONF_HOST: "http://192.168.1.212:80/",
+                    CONF_USE_LOCAL: True,
+                },
+            )
+        ]
+        res2 = await flow2.async_step_zeroconf(
+            _DiscoveryInfo(host="192.168.1.212", type="_mieleathome._tcp.local.")
+        )
+        assert res2["type"] == "abort"
+        assert res2["reason"] == "already_configured"
+
+        # 3. Existing Liebherr local entry on .10 -> second Liebherr on .11 is NOT aborted
+        flow3 = DomoLinkElectroConfigFlow()
+        flow3.context = {}
+        flow3._mock_entries = [
+            ConfigEntry(
+                entry_id="e_liebherr_1",
+                data={
+                    CONF_BRAND: "liebherr",
+                    CONF_HOST: "192.168.1.10",
+                    CONF_USE_LOCAL: True,
+                },
+            )
+        ]
+        res3 = await flow3.async_step_zeroconf(
+            _DiscoveryInfo(host="192.168.1.11", type="_liebherr._tcp.local.")
+        )
+        assert res3["type"] == "form"
+        assert res3["step_id"] == "auth"
+
+        # 4. async_step_scan filters out already-configured devices
+        async def _fake_discover(_hass: Any) -> list[DiscoveredAppliance]:
+            return [
+                DiscoveredAppliance("miele", "192.168.1.212", 80, "Miele", "_mieleathome._tcp.local."),
+                DiscoveredAppliance("liebherr", "192.168.1.11", 8080, "Liebherr", "_liebherr._tcp.local."),
+            ]
+
+        monkeypatch.setattr(
+            "custom_components.domolink_electromenager.discovery.async_discover_local_appliances",
+            _fake_discover,
+        )
+        flow4 = DomoLinkElectroConfigFlow()
+        flow4.hass = HomeAssistant()
+        flow4._mock_entries = flow._mock_entries
+        scan_res = await flow4.async_step_scan()
+        assert scan_res["type"] == "form"
+        assert scan_res["step_id"] == "scan"
+        assert len(flow4._discovered) == 1
+        assert flow4._discovered[0].brand == "liebherr"
 
     asyncio.run(_run())
