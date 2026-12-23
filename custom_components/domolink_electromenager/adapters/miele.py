@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import re
 import secrets
@@ -165,44 +166,69 @@ class MieleAdapter(BaseApplianceAdapter):
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
             raise AdapterConnectionError(f"Miele connection error: {err}") from err
 
+    @staticmethod
+    def _basic_auth_header(client_id: str, client_secret: str) -> str:
+        raw = f"{client_id}:{client_secret}".encode("utf-8")
+        return f"Basic {base64.b64encode(raw).decode('ascii')}"
+
     async def async_authenticate(self) -> dict[str, Any] | None:
         refresh_token = self.config.get(CONF_REFRESH_TOKEN)
+        client_id = self.config.get(CONF_CLIENT_ID)
+        client_secret = self.config.get(CONF_CLIENT_SECRET)
+        username = self.config.get(CONF_USERNAME)
+        password = self.config.get(CONF_PASSWORD)
+
         if refresh_token:
             form: dict[str, Any] = {
                 "grant_type": "refresh_token",
                 "refresh_token": refresh_token,
             }
-            if self.config.get(CONF_CLIENT_ID):
-                form["client_id"] = self.config[CONF_CLIENT_ID]
-            if self.config.get(CONF_CLIENT_SECRET):
-                form["client_secret"] = self.config[CONF_CLIENT_SECRET]
+            req_headers: dict[str, str] = {
+                "Content-Type": "application/x-www-form-urlencoded"
+            }
+            if client_id:
+                form["client_id"] = client_id
+            if client_secret:
+                form["client_secret"] = client_secret
+            if client_id and client_secret:
+                req_headers["Authorization"] = self._basic_auth_header(
+                    str(client_id), str(client_secret)
+                )
             token_url = (
                 MIELE_THIRD_PARTY_TOKEN_URL
-                if (self.config.get(CONF_CLIENT_ID) and self.config.get(CONF_CLIENT_SECRET))
+                if (client_id and client_secret)
                 else MIELE_OAUTH_URL
             )
-            payload = await self._request(
-                "POST",
-                token_url,
-                data=form,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
-            access_token = payload.get("access_token")
-            if not access_token:
-                raise AdapterAuthError("Miele OAuth2 refresh returned no access_token")
-            self.config[CONF_TOKEN] = access_token
-            if payload.get("refresh_token"):
-                self.config[CONF_REFRESH_TOKEN] = payload["refresh_token"]
-            return {
-                CONF_TOKEN: self.config[CONF_TOKEN],
-                CONF_REFRESH_TOKEN: self.config.get(CONF_REFRESH_TOKEN),
-            }
+            try:
+                payload = await self._request(
+                    "POST",
+                    token_url,
+                    data=form,
+                    headers=req_headers,
+                )
+                access_token = payload.get("access_token")
+                if not access_token:
+                    raise AdapterAuthError("Miele OAuth2 refresh returned no access_token")
+                self.config[CONF_TOKEN] = access_token
+                if payload.get("refresh_token"):
+                    self.config[CONF_REFRESH_TOKEN] = payload["refresh_token"]
+                return {
+                    CONF_TOKEN: self.config[CONF_TOKEN],
+                    CONF_REFRESH_TOKEN: self.config.get(CONF_REFRESH_TOKEN),
+                }
+            except AdapterAuthError as refresh_err:
+                # If refresh_token expired or was rejected, fall back to full OAuth2 re-login
+                # when credentials are available instead of failing permanently.
+                if not (username and password):
+                    raise
+                _LOGGER.info(
+                    "Miele refresh_token rejected (%s), falling back to full OAuth2 login",
+                    refresh_err,
+                )
+                self.config[CONF_TOKEN] = ""
+                self.config[CONF_REFRESH_TOKEN] = ""
 
-        username = self.config.get(CONF_USERNAME)
-        password = self.config.get(CONF_PASSWORD)
-        client_id = self.config.get(CONF_CLIENT_ID)
-        client_secret = self.config.get(CONF_CLIENT_SECRET)
-        if client_id and client_secret and username and password and not self.config.get(CONF_TOKEN):
+        if client_id and client_secret and username and password:
             region = str(self.config.get(CONF_REGION) or "fr-FR")
             vg = "fr-FR" if region.lower() == "eu" else region
             oauth_state = secrets.token_hex(8)
@@ -294,7 +320,7 @@ class MieleAdapter(BaseApplianceAdapter):
                 },
                 headers={
                     "Content-Type": "application/x-www-form-urlencoded",
-                    "Authorization": aiohttp.BasicAuth(client_id, client_secret).encode(),
+                    "Authorization": self._basic_auth_header(str(client_id), str(client_secret)),
                 },
             )
             access_token = payload.get("access_token")
