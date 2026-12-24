@@ -146,7 +146,10 @@ class MieleAdapter(BaseApplianceAdapter):
                 headers=req_headers,
             ) as resp:
                 if resp.status in (401, 403):
-                    raise AdapterAuthError(f"Miele authentication failed (HTTP {resp.status})")
+                    err_txt = (await resp.text())[:200]
+                    raise AdapterAuthError(
+                        f"Miele authentication failed (HTTP {resp.status}){f': {err_txt}' if err_txt else ''}"
+                    )
                 if resp.status >= 400:
                     text = await resp.text()
                     if resp.status == 400 and (
@@ -311,21 +314,31 @@ class MieleAdapter(BaseApplianceAdapter):
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
                 raise AdapterConnectionError(f"Miele OAuth2 auth error: {err}") from err
 
-            payload = await self._request(
-                "POST",
-                MIELE_THIRD_PARTY_TOKEN_URL,
-                data={
-                    "grant_type": "authorization_code",
-                    "code": code,
-                    "redirect_uri": MIELE_REDIRECT_URI,
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                },
-                headers={
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "Authorization": self._basic_auth_header(str(client_id), str(client_secret)),
-                },
-            )
+            token_form = {
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": MIELE_REDIRECT_URI,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "vg": vg,
+            }
+            try:
+                payload = await self._request(
+                    "POST",
+                    MIELE_THIRD_PARTY_TOKEN_URL,
+                    data=token_form,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+            except AdapterAuthError:
+                payload = await self._request(
+                    "POST",
+                    MIELE_THIRD_PARTY_TOKEN_URL,
+                    data=token_form,
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Authorization": self._basic_auth_header(str(client_id), str(client_secret)),
+                    },
+                )
             access_token = payload.get("access_token")
             if not access_token:
                 raise AdapterAuthError("Miele 3rd Party login returned no access_token")
