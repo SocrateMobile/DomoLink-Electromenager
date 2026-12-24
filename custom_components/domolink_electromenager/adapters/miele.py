@@ -325,23 +325,12 @@ class MieleAdapter(BaseApplianceAdapter):
                 "vg": vg,
             }
             token_url_auth = f"{MIELE_THIRD_PARTY_TOKEN_URL}?vg={vg}"
-            try:
-                payload = await self._request(
-                    "POST",
-                    token_url_auth,
-                    data=token_form,
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
-                )
-            except AdapterAuthError:
-                payload = await self._request(
-                    "POST",
-                    token_url_auth,
-                    data=token_form,
-                    headers={
-                        "Content-Type": "application/x-www-form-urlencoded",
-                        "Authorization": self._basic_auth_header(str(client_id), str(client_secret)),
-                    },
-                )
+            payload = await self._request(
+                "POST",
+                token_url_auth,
+                data=token_form,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
             access_token = payload.get("access_token")
             if not access_token:
                 raise AdapterAuthError("Miele 3rd Party login returned no access_token")
