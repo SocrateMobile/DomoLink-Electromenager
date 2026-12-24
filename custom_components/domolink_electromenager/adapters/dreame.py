@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
@@ -23,6 +25,7 @@ from ..const import (
     CONF_LOCAL_KEY,
     CONF_PASSWORD,
     CONF_PORT,
+    CONF_REFRESH_TOKEN,
     CONF_REGION,
     CONF_TOKEN,
     CONF_USE_LOCAL,
@@ -37,6 +40,19 @@ DREAME_CLOUD_HOSTS = {
     "cn": "https://cn.iot.dreame.tech:13267",
     "sg": "https://sg.iot.dreame.tech:13267",
 }
+
+MOVA_CLOUD_HOSTS = {
+    "eu": "https://eu.iot.mova-tech.com:13267",
+    "us": "https://us.iot.mova-tech.com:13267",
+    "cn": "https://cn.iot.mova-tech.com:13267",
+    "sg": "https://sg.iot.mova-tech.com:13267",
+}
+
+DREAME_PASSWORD_SALT = "RAylYC%fmSKp7%Tq"
+DREAME_BASIC_AUTH = "Basic ZHJlYW1lX2FwcHYxOkFQXmR2QHpAU1FZVnhOODg="
+MOVA_BASIC_AUTH = "Basic bW92YV9hcHA6VjdLb0NoTFc4dkhBQ3FHYg=="
+DREAME_USER_AGENT = "Dreame_Smarthome/2.1.9 (iPhone; iOS 18.4.1; Scale/3.00)"
+MOVA_USER_AGENT = "Mova_Smarthome/1.2.4 (iPhone; iOS 18.4.1; Scale/3.00)"
 
 # Standard MIoT siid/piid mapping for Dreame robots
 MIOT_PROPS: dict[tuple[int, int], str] = {
@@ -125,6 +141,7 @@ class DreameAdapter(BaseApplianceAdapter):
     brand_key = "dreame"
     display_name = "Dreame"
     supports_local = True
+    _account_type = "dreame"
 
     def __init__(
         self,
@@ -134,6 +151,7 @@ class DreameAdapter(BaseApplianceAdapter):
     ) -> None:
         super().__init__(session, config, entry_id)
         self._token: str | None = config.get(CONF_TOKEN)
+        self._refresh_token: str | None = config.get(CONF_REFRESH_TOKEN)
         self._host: str | None = config.get(CONF_HOST)
         self._port: int = int(config.get(CONF_PORT) or 54321)
         self._local_key: str | None = config.get(CONF_LOCAL_KEY)
@@ -141,7 +159,11 @@ class DreameAdapter(BaseApplianceAdapter):
             config.get(CONF_USE_LOCAL) or (self._host and self._local_key)
         )
         region = str(config.get(CONF_REGION) or "eu").lower()
-        self._base_url = DREAME_CLOUD_HOSTS.get(region, DREAME_CLOUD_HOSTS["eu"])
+        hosts_map = MOVA_CLOUD_HOSTS if self._account_type == "mova" else DREAME_CLOUD_HOSTS
+        self._base_url = hosts_map.get(region, hosts_map["eu"])
+        self._tenant_id: str = "000002" if self._account_type == "mova" else "000000"
+        self._basic_auth: str = MOVA_BASIC_AUTH if self._account_type == "mova" else DREAME_BASIC_AUTH
+        self._user_agent: str = MOVA_USER_AGENT if self._account_type == "mova" else DREAME_USER_AGENT
 
     @property
     def _is_local(self) -> bool:
@@ -149,8 +171,12 @@ class DreameAdapter(BaseApplianceAdapter):
 
     def _headers(self) -> dict[str, str]:
         return {
-            "Authorization": f"Bearer {self._token or ''}",
+            "Authorization": self._basic_auth,
+            "Dreame-Auth": self._token or "",
+            "Tenant-Id": self._tenant_id,
+            "User-Agent": self._user_agent,
             "Accept": "application/json",
+            "Content-Type": "application/json",
         }
 
     async def _cloud_request(
@@ -201,30 +227,78 @@ class DreameAdapter(BaseApplianceAdapter):
         if not username or not password:
             if self._is_local:
                 return None
-            raise AdapterAuthError("Dreame requires username and password or token")
+            raise AdapterAuthError(f"{self.display_name} requires username and password or token")
+
+        auth_headers = {
+            "Authorization": self._basic_auth,
+            "Tenant-Id": self._tenant_id,
+            "User-Agent": self._user_agent,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        }
+
+        if self._refresh_token:
+            refresh_body = (
+                f"grant_type=refresh_token&scope=all&platform=ANDROID"
+                f"&refresh_token={quote(str(self._refresh_token), safe='')}"
+            )
+            try:
+                async with self.session.post(
+                    f"{self._base_url}/dreame-auth/oauth/token",
+                    data=refresh_body,
+                    headers=auth_headers,
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        tok = data.get("access_token") or data.get("token")
+                        if tok:
+                            self._token = tok
+                            if data.get("refresh_token"):
+                                self._refresh_token = data["refresh_token"]
+                            if data.get("tenant_id"):
+                                self._tenant_id = str(data["tenant_id"])
+                            return {
+                                CONF_TOKEN: self._token,
+                                CONF_REFRESH_TOKEN: self._refresh_token or "",
+                            }
+            except (aiohttp.ClientError, TimeoutError):
+                pass
+
+        # Dreame/Mova cloud protocol requires MD5(password + salt)
+        pw_hash = hashlib.md5(
+            (str(password) + DREAME_PASSWORD_SALT).encode("utf-8")
+        ).hexdigest()  # nosec B324
+        form_body = (
+            f"grant_type=password&scope=all&platform=ANDROID&type=account"
+            f"&username={quote(str(username), safe='')}&password={pw_hash}"
+        )
 
         try:
             async with self.session.post(
                 f"{self._base_url}/dreame-auth/oauth/token",
-                data={
-                    "grant_type": "password",
-                    "username": username,
-                    "password": password,
-                },
+                data=form_body,
+                headers=auth_headers,
             ) as resp:
-                if resp.status in (401, 403):
-                    raise AdapterAuthError("Invalid Dreame credentials")
+                if resp.status in (400, 401, 403):
+                    raise AdapterAuthError(f"Invalid {self.display_name} credentials (HTTP {resp.status})")
                 if resp.status >= 400:
-                    raise AdapterConnectionError(f"Dreame auth failed ({resp.status})")
-                data = await resp.json()
+                    raise AdapterConnectionError(f"{self.display_name} auth failed (HTTP {resp.status})")
+                data = await resp.json(content_type=None)
         except (aiohttp.ClientError, TimeoutError) as err:
-            raise AdapterConnectionError(f"Dreame auth error: {err}") from err
+            raise AdapterConnectionError(f"{self.display_name} auth error: {err}") from err
 
         token = data.get("access_token") or data.get("token")
         if not token:
-            raise AdapterAuthError("Dreame auth response missing access_token")
+            raise AdapterAuthError(f"{self.display_name} auth response missing access_token")
         self._token = token
-        return {CONF_TOKEN: token}
+        if data.get("refresh_token"):
+            self._refresh_token = data["refresh_token"]
+        if data.get("tenant_id"):
+            self._tenant_id = str(data["tenant_id"])
+        result: dict[str, Any] = {CONF_TOKEN: token}
+        if self._refresh_token:
+            result[CONF_REFRESH_TOKEN] = self._refresh_token
+        return result
 
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
         payload = await self._cloud_request("POST", "/dreame-user-iot/iotuserbind/device/listV2", {})
@@ -471,3 +545,11 @@ class DreameAdapter(BaseApplianceAdapter):
         await self._cloud_request(
             "POST", "/dreame-iot-com-10000/device/sendCommand", payload
         )
+
+
+class MovaAdapter(DreameAdapter):
+    """Adapter for MOVA Home robot vacuums (eu.iot.mova-tech.com)."""
+
+    brand_key = "mova"
+    display_name = "MOVA"
+    _account_type = "mova"

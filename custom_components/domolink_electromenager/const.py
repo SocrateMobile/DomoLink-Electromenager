@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "domolink_electromenager"
 NAME = "DomoLink Électroménager"
-VERSION = "1.2.2"
+VERSION = "1.3.0"
 
 PANEL_URL_PATH = "domolink-electromenager"
 PANEL_TITLE = "Électroménager"
@@ -46,7 +46,7 @@ BRANDS: dict[str, dict[str, object]] = {
         "supports_local": True,
         "group": "white_goods",
         "auth_url": "https://developer.home-connect.com",
-        "auth_hint": "Créez une application sur developer.home-connect.com pour obtenir un Token OAuth2 (ou Client ID/Secret).",
+        "auth_hint": "Saisissez uniquement votre Client ID Home Connect (Device Flow) pour autoriser en 1 clic dans votre navigateur, OU collez directement un Token / Refresh Token OAuth2.",
     },
     "miele": {
         "name": "Miele",
@@ -177,6 +177,16 @@ BRANDS: dict[str, dict[str, object]] = {
         "group": "robot_vacuum",
         "auth_url": "https://www.dreametech.com",
         "auth_hint": "Utilisez vos identifiants de l'application Dreamehome (région eu par défaut).",
+    },
+    "mova": {
+        "name": "MOVA Home",
+        "short": "MOVA",
+        "color": "#0ea5e9",
+        "auth": "credentials",
+        "supports_local": True,
+        "group": "robot_vacuum",
+        "auth_url": "https://www.mova-tech.com",
+        "auth_hint": "Utilisez vos identifiants de l'application MOVA Home (région eu par défaut).",
     },
     "roborock": {
         "name": "Roborock",

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from typing import Any
 
 import aiohttp
@@ -119,11 +120,22 @@ class SmartThingsAdapter(BaseApplianceAdapter):
     async def async_authenticate(self) -> dict[str, Any] | None:
         refresh_token = self.config.get(CONF_REFRESH_TOKEN)
         if refresh_token:
+            form: dict[str, Any] = {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            }
+            req_headers: dict[str, str] = {"Content-Type": "application/x-www-form-urlencoded"}
+            cid = str(self.config.get("client_id") or "")
+            csec = str(self.config.get("client_secret") or "")
+            if cid and csec:
+                raw_auth = f"{cid}:{csec}".encode("utf-8")
+                req_headers["Authorization"] = f"Basic {base64.b64encode(raw_auth).decode('ascii')}"
+                form["client_id"] = cid
             payload = await self._request(
                 "POST",
                 SMARTTHINGS_OAUTH_URL,
-                data={"grant_type": "refresh_token", "refresh_token": refresh_token},
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=form,
+                headers=req_headers,
             )
             token = payload.get("access_token")
             if not token:
@@ -137,6 +149,9 @@ class SmartThingsAdapter(BaseApplianceAdapter):
             }
         if not self.config.get(CONF_TOKEN):
             raise AdapterAuthError("Missing SmartThings OAuth bearer token")
+        # Validate PAT immediately during config flow
+        if self.entry_id == "config_flow":
+            await self._request("GET", "/devices")
         return None
 
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:

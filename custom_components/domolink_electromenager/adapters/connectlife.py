@@ -19,6 +19,7 @@ from ..const import (
     CMD_START,
     CMD_STOP,
     CONF_PASSWORD,
+    CONF_REFRESH_TOKEN,
     CONF_TOKEN,
     CONF_USERNAME,
 )
@@ -27,6 +28,13 @@ from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 
 CONNECTLIFE_API_BASE = "https://api.connectlife.io"
 CONNECTLIFE_GIGYA_URL = "https://accounts.eu1.gigya.com/accounts.login"
+CONNECTLIFE_GIGYA_JWT_URL = "https://accounts.eu1.gigya.com/accounts.getJWT"
+CONNECTLIFE_OAUTH_AUTHORIZE_URL = "https://oauth.hijuconn.com/oauth/authorize"
+CONNECTLIFE_OAUTH_TOKEN_URL = "https://oauth.hijuconn.com/oauth/token"
+CONNECTLIFE_OAUTH_REDIRECT_URI = "https://api.connectlife.io/swagger/oauth2-redirect.html"
+CONNECTLIFE_GIGYA_API_KEY = "4_yhTWQmHFpZkQZDSV1uV-_A"
+CONNECTLIFE_CLIENT_ID = "5065059336212"
+CONNECTLIFE_CLIENT_SECRET = "07swfKgvJhC3ydOUS9YV_SwVz0i4LKqlOLGNUukYHVMsJRF1b-iWeUGcNlXyYCeK"
 
 _CONNECTLIFE_STATUS_MAP: dict[str, str] = {
     "0": "idle",
@@ -123,6 +131,38 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
     async def async_authenticate(self) -> dict[str, Any] | None:
         username = self.config.get(CONF_USERNAME)
         password = self.config.get(CONF_PASSWORD)
+        refresh_token = self.config.get(CONF_REFRESH_TOKEN)
+        api_key = str(self.config.get("gigya_api_key") or CONNECTLIFE_GIGYA_API_KEY)
+
+        if refresh_token:
+            try:
+                tok_resp = await self._request(
+                    "POST",
+                    CONNECTLIFE_OAUTH_TOKEN_URL,
+                    data={
+                        "client_id": CONNECTLIFE_CLIENT_ID,
+                        "client_secret": CONNECTLIFE_CLIENT_SECRET,
+                        "redirect_uri": CONNECTLIFE_OAUTH_REDIRECT_URI,
+                        "grant_type": "refresh_token",
+                        "refresh_token": refresh_token,
+                    },
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                access_token = tok_resp.get("access_token")
+                if access_token:
+                    self.config[CONF_TOKEN] = access_token
+                    if tok_resp.get("refresh_token"):
+                        self.config[CONF_REFRESH_TOKEN] = tok_resp["refresh_token"]
+                    return {
+                        CONF_TOKEN: self.config[CONF_TOKEN],
+                        CONF_REFRESH_TOKEN: self.config.get(CONF_REFRESH_TOKEN, ""),
+                    }
+            except (AdapterAuthError, AdapterConnectionError):
+                if not (username and password):
+                    raise
+                self.config[CONF_TOKEN] = ""
+                self.config[CONF_REFRESH_TOKEN] = ""
+
         if username and password and not self.config.get(CONF_TOKEN):
             gigya_resp = await self._request(
                 "POST",
@@ -130,22 +170,76 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
                 data={
                     "loginID": username,
                     "password": password,
-                    "apiKey": self.config.get("gigya_api_key", ""),
+                    "APIKey": api_key,
+                    "apiKey": api_key,
                 },
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
             if gigya_resp.get("errorCode", 0) != 0:
-                raise AdapterAuthError(
-                    f"ConnectLife Gigya login failed: {gigya_resp.get('errorMessage', 'unknown')}"
+                detail = gigya_resp.get("errorDetails") or gigya_resp.get("errorMessage", "unknown")
+                raise AdapterAuthError(f"ConnectLife Gigya login failed: {detail}")
+
+            session_info = gigya_resp.get("sessionInfo") or {}
+            # Legacy / mock direct sessionToken support
+            direct_token = session_info.get("sessionToken") or gigya_resp.get("access_token")
+            cookie_val = session_info.get("cookieValue")
+            uid = gigya_resp.get("UID")
+
+            if cookie_val and uid:
+                jwt_resp = await self._request(
+                    "POST",
+                    CONNECTLIFE_GIGYA_JWT_URL,
+                    data={"APIKey": api_key, "login_token": cookie_val},
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
                 )
-            token = (
-                gigya_resp.get("sessionInfo", {}).get("sessionToken")
-                or gigya_resp.get("access_token")
-            )
-            if not token:
+                id_token = jwt_resp.get("id_token")
+                if not id_token:
+                    raise AdapterAuthError("ConnectLife Gigya getJWT returned no id_token")
+
+                auth_resp = await self._request(
+                    "POST",
+                    CONNECTLIFE_OAUTH_AUTHORIZE_URL,
+                    json_body={
+                        "client_id": CONNECTLIFE_CLIENT_ID,
+                        "redirect_uri": CONNECTLIFE_OAUTH_REDIRECT_URI,
+                        "idToken": id_token,
+                        "response_type": "code",
+                        "thirdType": "CDC",
+                        "thirdClientId": uid,
+                    },
+                    headers={"Content-Type": "application/json", "Accept": "application/json"},
+                )
+                code = auth_resp.get("code")
+                if not code:
+                    raise AdapterAuthError("ConnectLife OAuth2 authorize returned no code")
+
+                tok_resp = await self._request(
+                    "POST",
+                    CONNECTLIFE_OAUTH_TOKEN_URL,
+                    data={
+                        "client_id": CONNECTLIFE_CLIENT_ID,
+                        "client_secret": CONNECTLIFE_CLIENT_SECRET,
+                        "redirect_uri": CONNECTLIFE_OAUTH_REDIRECT_URI,
+                        "grant_type": "authorization_code",
+                        "code": code,
+                    },
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                access_token = tok_resp.get("access_token")
+                if not access_token:
+                    raise AdapterAuthError("ConnectLife OAuth2 token exchange returned no access_token")
+                self.config[CONF_TOKEN] = access_token
+                if tok_resp.get("refresh_token"):
+                    self.config[CONF_REFRESH_TOKEN] = tok_resp["refresh_token"]
+                return {
+                    CONF_TOKEN: access_token,
+                    CONF_REFRESH_TOKEN: self.config.get(CONF_REFRESH_TOKEN, ""),
+                }
+
+            if not direct_token:
                 raise AdapterAuthError("ConnectLife Gigya login returned no token")
-            self.config[CONF_TOKEN] = token
-            return {CONF_TOKEN: token}
+            self.config[CONF_TOKEN] = direct_token
+            return {CONF_TOKEN: direct_token}
         if not self.config.get(CONF_TOKEN):
             raise AdapterAuthError("Missing ConnectLife credentials or token")
         return None

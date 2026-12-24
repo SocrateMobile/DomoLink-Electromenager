@@ -762,7 +762,7 @@ def test_adapter_registry_all_19_brands() -> None:
         adapters_pkg = importlib.import_module(pkg)
         importlib.reload(adapters_pkg)
         assert set(adapters_pkg.ADAPTER_REGISTRY.keys()) == set(BRANDS.keys())
-        assert len(adapters_pkg.ADAPTER_REGISTRY) == 19
+        assert len(adapters_pkg.ADAPTER_REGISTRY) == 20
 
         session = _make_session()
         for brand_key in BRANDS:

@@ -33,6 +33,10 @@
           "otp_code": "Code 2FA / OTP (optionnel)",
           "use_local": "Privilégier la connexion locale"
         }
+      },
+      "device_auth": {
+        "title": "Autorisation Home Connect (OAuth2)",
+        "description": "1. Ouvrez ce lien dans votre navigateur : {verification_uri}\n2. Saisissez le code : **{user_code}** et connectez-vous à votre compte Home Connect.\n3. Cliquez ensuite sur **Valider** ci-dessous."
       }
     },
     "error": {
@@ -43,6 +47,7 @@
     },
     "abort": {
       "already_configured": "Ce compte ou cet appareil est déjà configuré.",
+      "reauth_successful": "Ré-authentification réussie.",
       "not_supported": "Appareil non pris en charge."
     }
   },

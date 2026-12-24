@@ -29,6 +29,7 @@ from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 
 DEFAULT_API_BASE = "https://api.home-connect.com/api"
 CHINA_API_BASE = "https://api.home-connect.cn/api"
+OAUTH_DEVICE_AUTH_URL = "https://api.home-connect.com/security/oauth/device_authorization"
 OAUTH_TOKEN_URL = "https://api.home-connect.com/security/oauth/token"
 WS_ENDPOINT = "wss://reu.sdws.homeconnectegw.com:443/ws"
 
@@ -182,6 +183,46 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                 f"Home Connect connection error: {err}"
             ) from err
 
+    async def async_start_device_flow(self, client_id: str) -> dict[str, Any]:
+        """Start Home Connect OAuth2 Device Authorization Grant (RFC 8628)."""
+        payload = await self._request(
+            "POST",
+            OAUTH_DEVICE_AUTH_URL,
+            data={"client_id": client_id, "scope": "IdentifyAppliance Monitor Control Settings"},
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        )
+        if not payload.get("device_code") or not payload.get("user_code"):
+            raise AdapterAuthError("Home Connect device flow did not return device_code/user_code")
+        return payload
+
+    async def async_complete_device_flow(
+        self, client_id: str, device_code: str, client_secret: str = ""
+    ) -> dict[str, Any]:
+        """Exchange an authorized Home Connect device_code for access_token & refresh_token."""
+        form: dict[str, Any] = {
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": device_code,
+            "client_id": client_id,
+        }
+        if client_secret:
+            form["client_secret"] = client_secret
+        payload = await self._request(
+            "POST",
+            OAUTH_TOKEN_URL,
+            data=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        )
+        access_token = payload.get("access_token")
+        if not access_token:
+            raise AdapterAuthError("Home Connect device flow returned no access_token")
+        self.config[CONF_TOKEN] = access_token
+        if payload.get("refresh_token"):
+            self.config[CONF_REFRESH_TOKEN] = payload["refresh_token"]
+        return {
+            CONF_TOKEN: self.config[CONF_TOKEN],
+            CONF_REFRESH_TOKEN: self.config.get(CONF_REFRESH_TOKEN, ""),
+        }
+
     async def async_authenticate(self) -> dict[str, Any] | None:
         refresh_token = self.config.get(CONF_REFRESH_TOKEN)
         token = self.config.get(CONF_TOKEN)
@@ -212,6 +253,9 @@ class HomeConnectAdapter(BaseApplianceAdapter):
             }
         if not token:
             raise AdapterAuthError("Missing Home Connect OAuth2 token")
+        # Validate direct bearer token against Home Connect API
+        if self.entry_id == "config_flow":
+            await self._request("GET", "/homeappliances")
         return None
 
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:

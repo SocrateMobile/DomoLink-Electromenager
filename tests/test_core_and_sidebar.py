@@ -689,7 +689,7 @@ def test_all_brands_have_auth_links_and_discovery() -> None:
         infer_brand_from_zeroconf,
     )
 
-    assert len(BRANDS) == 19
+    assert len(BRANDS) == 20
     for key, meta in BRANDS.items():
         assert str(meta.get("auth_url", "")).startswith("https://"), f"Missing auth_url for {key}"
         assert str(meta.get("auth_hint", "")).strip(), f"Missing auth_hint for {key}"
