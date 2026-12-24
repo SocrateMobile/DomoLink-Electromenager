@@ -6,6 +6,7 @@ import base64
 import logging
 import re
 import secrets
+import time
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -100,6 +101,7 @@ class MieleAdapter(BaseApplianceAdapter):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._program_maps: dict[str, dict[str, int | str]] = {}
+        self._programs_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
     def _base_url(self) -> str:
         if self.config.get(CONF_USE_LOCAL) and self.config.get(CONF_HOST):
@@ -370,38 +372,59 @@ class MieleAdapter(BaseApplianceAdapter):
             raise AdapterAuthError("Missing Miele credentials or OAuth token")
         return None
 
-    async def async_fetch_appliances(self) -> list[ApplianceDevice]:
-        payload = await self._request("GET", "/devices?language=fr")
-        devices: list[ApplianceDevice] = []
-        for device_id, raw in payload.items():
-            if not isinstance(raw, dict):
-                continue
-            did = str(device_id)
-            programs_raw: list[dict[str, Any]] = []
-            actions_raw: dict[str, Any] = {}
+    async def _fetch_device_extras(
+        self, did: str
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Fetch /programs (15-min cache) and /actions in parallel for one appliance."""
+        now = time.monotonic()
+        cached_progs = self._programs_cache.get(did)
+
+        async def _get_programs() -> list[dict[str, Any]]:
+            if cached_progs is not None and (now - cached_progs[0]) < 900.0:
+                return cached_progs[1]
             try:
                 progs = await self._request("GET", f"/devices/{did}/programs?language=fr")
+                parsed: list[dict[str, Any]] = []
                 if isinstance(progs, list):
-                    programs_raw = progs
+                    parsed = progs
                 elif isinstance(progs, dict) and isinstance(progs.get("devices"), list):
-                    programs_raw = progs["devices"]
+                    parsed = progs["devices"]
+                self._programs_cache[did] = (now, parsed)
+                return parsed
             except Exception:
-                pass
+                return cached_progs[1] if cached_progs is not None else []
+
+        async def _get_actions() -> dict[str, Any]:
             try:
                 acts = await self._request("GET", f"/devices/{did}/actions")
-                if isinstance(acts, dict):
-                    actions_raw = acts
+                return acts if isinstance(acts, dict) else {}
             except Exception:
-                pass
-            devices.append(
-                self.normalize_appliance(
-                    did,
-                    raw,
-                    programs_raw=programs_raw,
-                    actions_raw=actions_raw,
-                )
+                return {}
+
+        programs_raw, actions_raw = await asyncio.gather(_get_programs(), _get_actions())
+        return programs_raw, actions_raw
+
+    async def async_fetch_appliances(self) -> list[ApplianceDevice]:
+        payload = await self._request("GET", "/devices?language=fr")
+        entries = [
+            (str(device_id), raw)
+            for device_id, raw in payload.items()
+            if isinstance(raw, dict)
+        ]
+        if not entries:
+            return []
+        extras_list = await asyncio.gather(
+            *(self._fetch_device_extras(did) for did, _ in entries)
+        )
+        return [
+            self.normalize_appliance(
+                did,
+                raw,
+                programs_raw=programs_raw,
+                actions_raw=actions_raw,
             )
-        return devices
+            for (did, raw), (programs_raw, actions_raw) in zip(entries, extras_list)
+        ]
 
     def normalize_appliance(
         self,
