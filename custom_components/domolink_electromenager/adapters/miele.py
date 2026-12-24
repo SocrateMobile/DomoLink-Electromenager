@@ -197,8 +197,10 @@ class MieleAdapter(BaseApplianceAdapter):
                 req_headers["Authorization"] = self._basic_auth_header(
                     str(client_id), str(client_secret)
                 )
+            region_r = str(self.config.get(CONF_REGION) or "fr-FR")
+            vg_r = "fr-FR" if region_r.lower() == "eu" else region_r
             token_url = (
-                MIELE_THIRD_PARTY_TOKEN_URL
+                f"{MIELE_THIRD_PARTY_TOKEN_URL}?vg={vg_r}"
                 if (client_id and client_secret)
                 else MIELE_OAUTH_URL
             )
@@ -322,17 +324,18 @@ class MieleAdapter(BaseApplianceAdapter):
                 "client_secret": client_secret,
                 "vg": vg,
             }
+            token_url_auth = f"{MIELE_THIRD_PARTY_TOKEN_URL}?vg={vg}"
             try:
                 payload = await self._request(
                     "POST",
-                    MIELE_THIRD_PARTY_TOKEN_URL,
+                    token_url_auth,
                     data=token_form,
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                 )
             except AdapterAuthError:
                 payload = await self._request(
                     "POST",
-                    MIELE_THIRD_PARTY_TOKEN_URL,
+                    token_url_auth,
                     data=token_form,
                     headers={
                         "Content-Type": "application/x-www-form-urlencoded",
