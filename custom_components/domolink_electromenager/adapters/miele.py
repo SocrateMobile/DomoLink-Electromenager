@@ -262,27 +262,30 @@ class MieleAdapter(BaseApplianceAdapter):
                     code = parse_qs(urlparse(location).query).get("code", [None])[0]
                     if not code and auth_resp.status == 200:
                         body = await auth_resp.text()
-                        # Check for authorization code embedded in JS redirect or meta refresh
+                        # Check for authorization code embedded in JS redirect, meta refresh, or hidden <form method="get">
                         m_code = re.search(r"[?&]code=([A-Za-z0-9._~-]+)", body)
                         if m_code:
                             code = m_code.group(1)
-                        elif "<form" in body.lower():
-                            # Submit OAuth2 consent/grant form if Miele returned a confirmation step
-                            action_m = re.search(r'<form[^>]*action=["\']([^"\']+)["\']', body, re.IGNORECASE)
-                            action_path = action_m.group(1) if action_m else "/oauth/auth"
-                            action_url = (
-                                action_path
-                                if action_path.startswith("http")
-                                else f"https://api.mcs3.miele.com{action_path}"
-                            )
+                        if not code and "<form" in body.lower():
+                            # Extract all <input> name/value pairs regardless of attribute order
                             consent_data: dict[str, str] = {}
-                            for inp_m in re.finditer(
-                                r'<input[^>]*name=["\']([^"\']+)["\'][^>]*value=["\']([^"\']*)["\']',
-                                body,
-                                re.IGNORECASE,
-                            ):
-                                consent_data[inp_m.group(1)] = inp_m.group(2)
-                            if consent_data:
+                            for tag_m in re.finditer(r"<input\b[^>]*>", body, re.IGNORECASE):
+                                tag = tag_m.group(0)
+                                nm = re.search(r'\bname=["\']([^"\']+)["\']', tag, re.IGNORECASE)
+                                vm = re.search(r'\bvalue=["\']([^"\']*)["\']', tag, re.IGNORECASE)
+                                if nm and vm:
+                                    consent_data[nm.group(1)] = vm.group(1)
+                            if consent_data.get("code"):
+                                code = consent_data["code"]
+                            elif consent_data:
+                                # Submit OAuth2 consent/grant form if Miele returned a confirmation step
+                                action_m = re.search(r'<form[^>]*action=["\']([^"\']+)["\']', body, re.IGNORECASE)
+                                action_path = action_m.group(1) if action_m else "/oauth/auth"
+                                action_url = (
+                                    action_path
+                                    if action_path.startswith("http")
+                                    else f"https://api.mcs3.miele.com{action_path}"
+                                )
                                 async with self.session.request(
                                     "POST",
                                     action_url,

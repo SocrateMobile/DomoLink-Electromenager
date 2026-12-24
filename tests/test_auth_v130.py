@@ -121,3 +121,45 @@ def test_smartthings_validates_pat_on_config_flow() -> None:
     adapter = SmartThingsAdapter(session, {"token": "bad_pat"}, "config_flow")
     with pytest.raises(AdapterAuthError):
         asyncio.run(adapter.async_authenticate())
+
+
+def test_miele_hidden_get_form_code_extraction() -> None:
+    from custom_components.domolink_electromenager.adapters.miele import MieleAdapter
+
+    html_body = (
+        '<html><body><form class="hidden" method="get" action="https://www.miele.com">'
+        '<input type="hidden" value="FR_AUTH_CODE_99" name="code" />'
+        '<input type="hidden" name="state" value="abc" />'
+        "</form></body></html>"
+    )
+
+    def fake_request(method, url, **kwargs):
+        if "/oauth/auth" in url:
+            resp = MagicMock()
+            resp.status = 200
+            resp.headers = {}
+            resp.text = AsyncMock(return_value=html_body)
+            cm = MagicMock()
+            cm.__aenter__ = AsyncMock(return_value=resp)
+            cm.__aexit__ = AsyncMock(return_value=False)
+            return cm
+        if "/thirdparty/token" in url:
+            assert kwargs["data"]["code"] == "FR_AUTH_CODE_99"
+            return _mock_resp(200, {"access_token": "miele_at", "refresh_token": "miele_rt"})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    session = MagicMock()
+    session.request = MagicMock(side_effect=fake_request)
+    adapter = MieleAdapter(
+        session,
+        {
+            "client_id": "cid",
+            "client_secret": "csec",
+            "username": "user@ex.fr",
+            "password": "pw",
+            "region": "fr-FR",
+        },
+        "config_flow",
+    )
+    res = asyncio.run(adapter.async_authenticate())
+    assert res == {"token": "miele_at", "refresh_token": "miele_rt"}
