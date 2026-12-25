@@ -30,6 +30,10 @@ from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 DEFAULT_API_BASE = "https://api.home-connect.com/api"
 CHINA_API_BASE = "https://api.home-connect.cn/api"
 OAUTH_TOKEN_URL = "https://api.home-connect.com/security/oauth/token"
+OAUTH_DEVICE_AUTH_URL = "https://api.home-connect.com/security/oauth/device_authorization"
+CHINA_OAUTH_TOKEN_URL = "https://api.home-connect.cn/security/oauth/token"
+CHINA_OAUTH_DEVICE_AUTH_URL = "https://api.home-connect.cn/security/oauth/device_authorization"
+OAUTH_DEFAULT_SCOPE = "IdentifyAppliance Monitor Control Settings"
 WS_ENDPOINT = "wss://reu.sdws.homeconnectegw.com:443/ws"
 
 _CATEGORY_MAP: dict[str, ApplianceCategory] = {
@@ -182,6 +186,90 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                 f"Home Connect connection error: {err}"
             ) from err
 
+    def _oauth_token_url(self) -> str:
+        if str(self.config.get(CONF_REGION, "eu")).lower() == "cn":
+            return CHINA_OAUTH_TOKEN_URL
+        return OAUTH_TOKEN_URL
+
+    def _oauth_device_auth_url(self) -> str:
+        if str(self.config.get(CONF_REGION, "eu")).lower() == "cn":
+            return CHINA_OAUTH_DEVICE_AUTH_URL
+        return OAUTH_DEVICE_AUTH_URL
+
+    async def async_start_device_flow(self) -> dict[str, Any]:
+        """Start OAuth2 Device Flow so users can authorize in browser without scripts."""
+        client_id = str(self.config.get("client_id") or "").strip()
+        if not client_id:
+            raise AdapterAuthError("Home Connect Device Flow requires client_id")
+        payload = await self._request(
+            "POST",
+            self._oauth_device_auth_url(),
+            data={
+                "client_id": client_id,
+                "scope": OAUTH_DEFAULT_SCOPE,
+            },
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        device_code = payload.get("device_code")
+        user_code = payload.get("user_code")
+        verification_uri = payload.get("verification_uri")
+        if not device_code or not verification_uri:
+            raise AdapterAuthError("Home Connect Device Flow returned incomplete response")
+        return {
+            "device_code": str(device_code),
+            "user_code": str(user_code or ""),
+            "verification_uri": str(verification_uri),
+            "verification_uri_complete": str(
+                payload.get("verification_uri_complete") or verification_uri
+            ),
+            "expires_in": int(payload.get("expires_in", 300)),
+            "interval": int(payload.get("interval", 5)),
+        }
+
+    async def async_poll_device_flow(self, device_code: str) -> dict[str, Any] | None:
+        """Exchange Home Connect device_code for OAuth2 tokens.
+
+        Returns None while authorization is still pending.
+        """
+        form: dict[str, Any] = {
+            "grant_type": "device_code",
+            "device_code": device_code,
+        }
+        if self.config.get("client_id"):
+            form["client_id"] = str(self.config["client_id"]).strip()
+        if self.config.get("client_secret"):
+            form["client_secret"] = str(self.config["client_secret"]).strip()
+
+        try:
+            async with self.session.request(
+                "POST",
+                self._oauth_token_url(),
+                data=form,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            ) as resp:
+                payload = await resp.json(content_type=None)
+                if not isinstance(payload, dict):
+                    payload = {}
+                if resp.status == 200 and payload.get("access_token"):
+                    self.config[CONF_TOKEN] = payload["access_token"]
+                    if payload.get("refresh_token"):
+                        self.config[CONF_REFRESH_TOKEN] = payload["refresh_token"]
+                    return {
+                        CONF_TOKEN: self.config[CONF_TOKEN],
+                        CONF_REFRESH_TOKEN: self.config.get(CONF_REFRESH_TOKEN),
+                    }
+                error = str(payload.get("error") or "")
+                if resp.status == 400 and error in ("authorization_pending", "slow_down"):
+                    return None
+                desc = payload.get("error_description") or error or f"HTTP {resp.status}"
+                raise AdapterAuthError(f"Home Connect Device Flow failed: {desc}")
+        except AdapterAuthError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+            raise AdapterConnectionError(
+                f"Home Connect Device Flow connection error: {err}"
+            ) from err
+
     async def async_authenticate(self) -> dict[str, Any] | None:
         refresh_token = self.config.get(CONF_REFRESH_TOKEN)
         token = self.config.get(CONF_TOKEN)
@@ -196,7 +284,7 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                 form["client_secret"] = self.config["client_secret"]
             payload = await self._request(
                 "POST",
-                OAUTH_TOKEN_URL,
+                self._oauth_token_url(),
                 data=form,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )

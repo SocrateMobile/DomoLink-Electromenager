@@ -21,6 +21,34 @@ from .irobot import IRobotAdapter
 from .lg_thinq import LgThinqAdapter
 from .liebherr import LiebherrAdapter
 from .miele import MieleAdapter
+from .multimedia import (
+    DenonAdapter,
+    DevialetAdapter,
+    LgWebOsAdapter,
+    OnkyoAdapter,
+    PjlinkAdapter,
+    SonosAdapter,
+    SonyBraviaAdapter,
+    YamahaAdapter,
+)
+from .multimedia_extended import (
+    BangOlufsenAdapter,
+    BluosAdapter,
+    BoseAdapter,
+    FocalNaimAdapter,
+    KefAdapter,
+    KodiAdapter,
+    PhilipsTvAdapter,
+    RokuAdapter,
+    WiimAdapter,
+)
+from .multimedia_more import (
+    CambridgeAudioAdapter,
+    GoogleCastAdapter,
+    PanasonicTvAdapter,
+    SennheiserAdapter,
+    SpotifyConnectAdapter,
+)
 from .narwal import NarwalAdapter
 from .roborock import RoborockAdapter
 from .smartthings import SmartThingsAdapter
@@ -46,6 +74,29 @@ ADAPTER_REGISTRY: dict[str, type[BaseApplianceAdapter]] = {
     "ecovacs": EcovacsAdapter,
     "eufy_clean": EufyCleanAdapter,
     "narwal": NarwalAdapter,
+    # Multimedia adapters
+    "onkyo": OnkyoAdapter,
+    "denon": DenonAdapter,
+    "sonos": SonosAdapter,
+    "devialet": DevialetAdapter,
+    "yamaha": YamahaAdapter,
+    "pjlink": PjlinkAdapter,
+    "lg_webos": LgWebOsAdapter,
+    "sony_bravia": SonyBraviaAdapter,
+    "wiim": WiimAdapter,
+    "bluos": BluosAdapter,
+    "kef": KefAdapter,
+    "focal_naim": FocalNaimAdapter,
+    "bose": BoseAdapter,
+    "bang_olufsen": BangOlufsenAdapter,
+    "philips_tv": PhilipsTvAdapter,
+    "roku": RokuAdapter,
+    "kodi": KodiAdapter,
+    "cambridge_audio": CambridgeAudioAdapter,
+    "sennheiser": SennheiserAdapter,
+    "panasonic_tv": PanasonicTvAdapter,
+    "google_cast": GoogleCastAdapter,
+    "spotify": SpotifyConnectAdapter,
 }
 
 
@@ -64,25 +115,47 @@ def create_adapter(
 
 __all__ = [
     "ADAPTER_REGISTRY",
+    "BangOlufsenAdapter",
     "BaseApplianceAdapter",
+    "BluosAdapter",
+    "BoseAdapter",
+    "CambridgeAudioAdapter",
     "ConnectLifeAdapter",
     "CookidooAdapter",
+    "DenonAdapter",
+    "DevialetAdapter",
     "DreameAdapter",
     "DysonAdapter",
     "EcovacsAdapter",
     "ElectroluxAdapter",
     "EufyCleanAdapter",
+    "FocalNaimAdapter",
+    "GoogleCastAdapter",
     "HomeConnectAdapter",
     "HomeIdAdapter",
     "HomeWhizAdapter",
     "HonAdapter",
     "IRobotAdapter",
+    "KefAdapter",
+    "KodiAdapter",
     "LgThinqAdapter",
+    "LgWebOsAdapter",
     "LiebherrAdapter",
     "MieleAdapter",
     "NarwalAdapter",
+    "OnkyoAdapter",
+    "PanasonicTvAdapter",
+    "PhilipsTvAdapter",
+    "PjlinkAdapter",
     "RoborockAdapter",
+    "RokuAdapter",
+    "SennheiserAdapter",
     "SmartThingsAdapter",
+    "SonosAdapter",
+    "SonyBraviaAdapter",
+    "SpotifyConnectAdapter",
     "WhirlpoolAdapter",
+    "WiimAdapter",
+    "YamahaAdapter",
     "create_adapter",
 ]

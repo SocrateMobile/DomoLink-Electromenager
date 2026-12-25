@@ -49,7 +49,58 @@ _OIC_TYPE_MAP: dict[str, ApplianceCategory] = {
     "oic.d.waterpurifier": ApplianceCategory.OTHER,
     "x.com.samsung.d.shoedresser": ApplianceCategory.LAUNDRY,
     "x.com.samsung.d.airdresser": ApplianceCategory.LAUNDRY,
+    "oic.d.tv": ApplianceCategory.TV,
+    "oic.d.stb": ApplianceCategory.TV,
+    "x.com.st.d.projector": ApplianceCategory.PROJECTOR,
+    "oic.d.networkaudio": ApplianceCategory.AUDIO,
+    "oic.d.speaker": ApplianceCategory.AUDIO,
 }
+
+
+_NON_APPLIANCE_TOKENS = (
+    "oic.d.light",
+    "oic.d.switch",
+    "oic.d.smartplug",
+    "oic.d.sensor",
+    "oic.d.thermostat",
+    "oic.d.lock",
+    "oic.d.camera",
+    "oic.d.wirelessrouter",
+    "oic.d.bridge",
+    "c2c-rgbw-color-bulb",
+    "color-bulb",
+    "bulb",
+    "light",
+    "smartplug",
+    "camera",
+)
+
+_APPLIANCE_CAPABILITY_PREFIXES = (
+    "washer",
+    "dryer",
+    "dishwasher",
+    "oven",
+    "refrigerat",
+    "fridge",
+    "freezer",
+    "cooktop",
+    "hood",
+    "robotcleaner",
+    "airconditioner",
+    "airpurifier",
+    "shoedresser",
+    "airdresser",
+    "audiovolume",
+    "audiomute",
+    "mediainputsource",
+    "tvchannel",
+    "samsungce.",
+    "custom.fridge",
+    "custom.washer",
+    "custom.dryer",
+    "custom.dishwasher",
+    "custom.oven",
+)
 
 
 class SmartThingsAdapter(BaseApplianceAdapter):
@@ -139,13 +190,50 @@ class SmartThingsAdapter(BaseApplianceAdapter):
             raise AdapterAuthError("Missing SmartThings OAuth bearer token")
         return None
 
+    @classmethod
+    def _is_home_appliance(cls, raw: dict[str, Any]) -> bool:
+        """Filter out non-appliance SmartThings devices (bulbs, TVs, plugs, batteries)."""
+        ocf = raw.get("ocf") or {}
+        oic_type = str(ocf.get("ocfDeviceType") or "").lower()
+        dev_type_name = str(raw.get("deviceTypeName") or "").lower()
+        label = str(raw.get("label") or raw.get("name") or "").lower()
+
+        if oic_type in _OIC_TYPE_MAP:
+            return True
+
+        combined_type = f"{oic_type} {dev_type_name}"
+        if any(tok in combined_type for tok in _NON_APPLIANCE_TOKENS):
+            return False
+
+        # Check declared device capabilities when present
+        components = raw.get("components")
+        if isinstance(components, list):
+            cap_ids: list[str] = []
+            for comp in components:
+                if isinstance(comp, dict):
+                    for cap in comp.get("capabilities") or []:
+                        if isinstance(cap, dict) and cap.get("id"):
+                            cap_ids.append(str(cap["id"]).lower())
+            if cap_ids:
+                if any(
+                    any(cid.startswith(pref) or pref in cid for pref in _APPLIANCE_CAPABILITY_PREFIXES)
+                    for cid in cap_ids
+                ):
+                    return True
+                # Device declares capabilities but none are appliance-related
+                if cls.infer_category(f"{combined_type} {label}") == ApplianceCategory.OTHER:
+                    return False
+
+        # Fallback: require either known appliance category or no explicit non-appliance hint
+        return cls.infer_category(f"{combined_type} {label}") != ApplianceCategory.OTHER
+
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
         resp = await self._request("GET", "/devices")
         items = resp.get("items", [])
         devices: list[ApplianceDevice] = []
         for raw in items:
             dev_id = str(raw.get("deviceId", ""))
-            if not dev_id:
+            if not dev_id or not self._is_home_appliance(raw):
                 continue
             status_resp = await self._request("GET", f"/devices/{dev_id}/status")
             devices.append(self.normalize_appliance(raw, status_resp))

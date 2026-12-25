@@ -567,43 +567,46 @@ def test_connectlife_3zone_wine_cooler_and_autodose() -> None:
     session = _MockSession(
         [
             (
-                "/api/v1/appliance",
+                "/clife-svc/pu/get_device_status_list",
                 _MockResponse(
                     200,
                     {
-                        "appliances": [
-                            {
-                                "puid": "CL-WC-1",
-                                "deviceTypeCode": "WineCooler",
-                                "deviceNickName": "Cave Hisense",
-                                "offlineState": 0,
-                                "statusList": {
-                                    "RunningState": "running",
-                                    "Zone1TargetTemp": 12,
-                                    "Zone1CurrentTemp": 12.2,
-                                    "Zone1Humidity": 70,
-                                    "Zone2TargetTemp": 7,
-                                    "Zone2CurrentTemp": 7.1,
-                                    "Zone2Humidity": 65,
-                                    "Zone3TargetTemp": 16,
-                                    "Zone3CurrentTemp": 15.9,
-                                    "Zone3Humidity": 72,
-                                    "FlatPeak": True,
-                                    "GridRelief": False,
+                        "response": {
+                            "resultCode": 0,
+                            "deviceList": [
+                                {
+                                    "puid": "CL-WC-1",
+                                    "deviceTypeCode": "WineCooler",
+                                    "deviceNickName": "Cave Hisense",
+                                    "offlineState": 0,
+                                    "statusList": {
+                                        "RunningState": "running",
+                                        "Zone1TargetTemp": 12,
+                                        "Zone1CurrentTemp": 12.2,
+                                        "Zone1Humidity": 70,
+                                        "Zone2TargetTemp": 7,
+                                        "Zone2CurrentTemp": 7.1,
+                                        "Zone2Humidity": 65,
+                                        "Zone3TargetTemp": 16,
+                                        "Zone3CurrentTemp": 15.9,
+                                        "Zone3Humidity": 72,
+                                        "FlatPeak": True,
+                                        "GridRelief": False,
+                                    },
                                 },
-                            },
-                            {
-                                "puid": "CL-DW-1",
-                                "deviceTypeCode": "Dishwasher",
-                                "deviceNickName": "ASKO LV",
-                                "offlineState": 0,
-                                "statusList": {
-                                    "RunningState": "delayed",
-                                    "DishwasherAutodoseQuantity": 42,
-                                    "DryerSmartDelay": 90,
+                                {
+                                    "puid": "CL-DW-1",
+                                    "deviceTypeCode": "Dishwasher",
+                                    "deviceNickName": "ASKO LV",
+                                    "offlineState": 0,
+                                    "statusList": {
+                                        "RunningState": "delayed",
+                                        "DishwasherAutodoseQuantity": 42,
+                                        "DryerSmartDelay": 90,
+                                    },
                                 },
-                            },
-                        ]
+                            ],
+                        }
                     },
                 ),
             )
@@ -620,6 +623,185 @@ def test_connectlife_3zone_wine_cooler_and_autodose() -> None:
     assert dw.category == ApplianceCategory.DISHWASHER
     assert dw.consumables[0].remaining_pct == 42
     assert dw.delay_start_seconds == 5400
+
+
+def test_home_connect_device_flow_and_smartthings_filtering() -> None:
+    # Home Connect Device Flow: init -> pending -> token
+    hc_session = _MockSession(
+        [
+            (
+                "device_authorization",
+                _MockResponse(
+                    200,
+                    {
+                        "device_code": "dev-123",
+                        "user_code": "ABCD-EFGH",
+                        "verification_uri": "https://verify.home-connect.com",
+                        "verification_uri_complete": "https://verify.home-connect.com?user_code=ABCD-EFGH",
+                        "expires_in": 300,
+                        "interval": 5,
+                    },
+                ),
+            ),
+            (
+                "oauth/token",
+                _MockResponse(400, {"error": "authorization_pending"}),
+            ),
+        ]
+    )
+    hc = HomeConnectAdapter(hc_session, {"client_id": "hc-client-1"}, "e_hc_df")
+    df = asyncio.run(hc.async_start_device_flow())
+    assert df["device_code"] == "dev-123"
+    assert df["user_code"] == "ABCD-EFGH"
+    assert asyncio.run(hc.async_poll_device_flow("dev-123")) is None
+
+    hc_ok_session = _MockSession(
+        [
+            (
+                "oauth/token",
+                _MockResponse(
+                    200,
+                    {"access_token": "hc-tok-1", "refresh_token": "hc-rt-1"},
+                ),
+            )
+        ]
+    )
+    hc_ok = HomeConnectAdapter(hc_ok_session, {"client_id": "hc-client-1"}, "e_hc_df2")
+    tokens = asyncio.run(hc_ok.async_poll_device_flow("dev-123"))
+    assert tokens == {"token": "hc-tok-1", "refresh_token": "hc-rt-1"}
+
+    # SmartThings: keep appliances AND TV/audio (Multimedia), exclude bulbs & batteries
+    st_session = _MockSession(
+        [
+            (
+                "/devices/ST-TV-1/status",
+                _MockResponse(200, {"components": {"main": {}}}),
+            ),
+            (
+                "/devices/ST-WASH-1/status",
+                _MockResponse(200, {"components": {"main": {}}}),
+            ),
+            (
+                "/devices",
+                _MockResponse(
+                    200,
+                    {
+                        "items": [
+                            {
+                                "deviceId": "ST-BULB-1",
+                                "label": "A.E27",
+                                "deviceTypeName": "c2c-rgbw-color-bulb",
+                            },
+                            {
+                                "deviceId": "ST-TV-1",
+                                "label": "Samsung 7 Series (49)",
+                                "ocf": {"ocfDeviceType": "oic.d.tv"},
+                            },
+                            {
+                                "deviceId": "ST-BATT-1",
+                                "label": "Fossibot",
+                                "deviceTypeName": "Fossibot",
+                            },
+                            {
+                                "deviceId": "ST-WASH-1",
+                                "label": "Lave-linge",
+                                "ocf": {"ocfDeviceType": "oic.d.washer"},
+                            },
+                        ]
+                    },
+                ),
+            ),
+        ]
+    )
+    st = SmartThingsAdapter(st_session, {"token": "st-tok"}, "e_st_filter")
+    devs = asyncio.run(st.async_fetch_appliances())
+    assert [(d.native_id, d.category) for d in devs] == [
+        ("ST-TV-1", ApplianceCategory.TV),
+        ("ST-WASH-1", ApplianceCategory.LAUNDRY),
+    ]
+
+
+def test_connectlife_gigya_oauth_and_gateway_signing() -> None:
+    session = _MockSession(
+        [
+            (
+                "accounts.login",
+                _MockResponse(
+                    200,
+                    {
+                        "errorCode": 0,
+                        "UID": "uid-123",
+                        "sessionInfo": {"cookieValue": "gigya-cookie"},
+                    },
+                ),
+            ),
+            ("accounts.getJWT", _MockResponse(200, {"id_token": "jwt-123"})),
+            ("oauth/authorize", _MockResponse(200, {"code": "code-123"})),
+            (
+                "oauth/token",
+                _MockResponse(
+                    200,
+                    {"access_token": "cl-oauth-tok", "refresh_token": "cl-rt"},
+                ),
+            ),
+            (
+                "/clife-svc/pu/get_device_status_list",
+                _MockResponse(
+                    200,
+                    {
+                        "response": {
+                            "resultCode": 0,
+                            "deviceList": [
+                                {
+                                    "puid": "FRIDGE-1",
+                                    "deviceTypeCode": "Refrigerator",
+                                    "deviceNickName": "Frigo Hisense",
+                                    "offlineState": 0,
+                                    "statusList": {
+                                        "FridgeTemp": 4,
+                                        "FridgeTargetTemp": 4,
+                                        "FreezerTemp": -18,
+                                        "FreezerTargetTemp": -18,
+                                    },
+                                }
+                            ],
+                        }
+                    },
+                ),
+            ),
+        ]
+    )
+    adapter = ConnectLifeAdapter(
+        session, {"username": "user@example.com", "password": "secret"}, "e_cl_auth"
+    )
+    auth_res = asyncio.run(adapter.async_authenticate())
+    assert auth_res == {"token": "cl-oauth-tok", "refresh_token": "cl-rt"}
+    assert session.calls[0]["data"]["APIKey"] == "4_yhTWQmHFpZkQZDSV1uV-_A"
+
+    devs = asyncio.run(adapter.async_fetch_appliances())
+    assert len(devs) == 1
+    assert devs[0].category == ApplianceCategory.REFRIGERATION
+    gw_params = session.calls[-1]["params"]
+    assert gw_params["accessToken"] == "cl-oauth-tok"
+    assert gw_params["appId"] == "47110565134383"
+    assert len(gw_params["sign"]) > 20
+
+    tos_session = _MockSession(
+        [
+            (
+                "accounts.login",
+                _MockResponse(
+                    200,
+                    {"errorCode": 206001, "errorMessage": "Account Pending Registration"},
+                ),
+            )
+        ]
+    )
+    tos_adapter = ConnectLifeAdapter(
+        tos_session, {"username": "u", "password": "p"}, "e_cl_tos"
+    )
+    with pytest.raises(AdapterAuthError, match="Terms & Conditions"):
+        asyncio.run(tos_adapter.async_authenticate())
 
 
 def test_smartthings_capabilities_and_commands() -> None:

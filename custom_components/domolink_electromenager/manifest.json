@@ -9,12 +9,24 @@
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/SocrateMobile/DomoLink-Electromenager/issues",
   "requirements": [],
-  "version": "1.2.1",
+  "version": "1.3.0",
   "zeroconf": [
     {"type": "_homeconnect._tcp.local."},
     {"type": "_mieleathome._tcp.local."},
     {"type": "_dyson_mqtt._tcp.local."},
     {"type": "_liebherr._tcp.local."},
-    {"type": "_fb._tcp.local."}
+    {"type": "_fb._tcp.local."},
+    {"type": "_sonos._tcp.local."},
+    {"type": "_devialet-http._tcp.local."},
+    {"type": "_heos-audio._tcp.local."},
+    {"type": "_yamaha._tcp.local."},
+    {"type": "_linkplay._tcp.local."},
+    {"type": "_musc._tcp.local."},
+    {"type": "_leo._tcp.local."},
+    {"type": "_bose-passport._tcp.local."},
+    {"type": "_smoip._tcp.local."},
+    {"type": "_sennheiser._tcp.local."},
+    {"type": "_googlecast._tcp.local."},
+    {"type": "_androidtvremote2._tcp.local."}
   ]
 }

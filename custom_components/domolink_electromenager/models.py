@@ -7,7 +7,7 @@ from typing import Any
 
 
 class ApplianceCategory(StrEnum):
-    """Normalized appliance categories across all 19 brands."""
+    """Normalized appliance and multimedia categories across all brands."""
 
     LAUNDRY = "laundry"
     DISHWASHER = "dishwasher"
@@ -16,7 +16,21 @@ class ApplianceCategory(StrEnum):
     COFFEE = "coffee"
     ROBOT_VACUUM = "robot_vacuum"
     AIR_TREATMENT = "air_treatment"
+    TV = "tv"
+    PROJECTOR = "projector"
+    AVR = "avr"
+    AUDIO = "audio"
     OTHER = "other"
+
+
+MULTIMEDIA_CATEGORIES: frozenset[ApplianceCategory] = frozenset(
+    {
+        ApplianceCategory.TV,
+        ApplianceCategory.PROJECTOR,
+        ApplianceCategory.AVR,
+        ApplianceCategory.AUDIO,
+    }
+)
 
 
 CATEGORY_LABELS_FR: dict[str, str] = {
@@ -27,6 +41,10 @@ CATEGORY_LABELS_FR: dict[str, str] = {
     ApplianceCategory.COFFEE: "Café & Boissons",
     ApplianceCategory.ROBOT_VACUUM: "Robots Aspirateurs",
     ApplianceCategory.AIR_TREATMENT: "Traitement de l'air",
+    ApplianceCategory.TV: "TV & Écrans",
+    ApplianceCategory.PROJECTOR: "Vidéoprojecteurs",
+    ApplianceCategory.AVR: "Amplis & Home-Cinéma",
+    ApplianceCategory.AUDIO: "Audio & Enceintes Hi-Fi",
     ApplianceCategory.OTHER: "Autres appareils",
 }
 

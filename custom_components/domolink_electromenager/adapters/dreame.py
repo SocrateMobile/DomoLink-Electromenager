@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from typing import Any
 
@@ -37,6 +38,12 @@ DREAME_CLOUD_HOSTS = {
     "cn": "https://cn.iot.dreame.tech:13267",
     "sg": "https://sg.iot.dreame.tech:13267",
 }
+
+DREAME_AUTH_BASIC = "Basic ZHJlYW1lX2FwcHYxOkFQXmR2QHpAU1FZVnhOODg="
+DREAME_PASSWORD_SALT = "RAylYC%fmSKp7%Tq"
+DREAME_DEFAULT_TENANT_ID = "000000"
+DREAME_USER_AGENT = "Dart/3.9 (dart:io)"
+DREAME_META = "cv=a_102060300"
 
 # Standard MIoT siid/piid mapping for Dreame robots
 MIOT_PROPS: dict[tuple[int, int], str] = {
@@ -142,6 +149,8 @@ class DreameAdapter(BaseApplianceAdapter):
         )
         region = str(config.get(CONF_REGION) or "eu").lower()
         self._base_url = DREAME_CLOUD_HOSTS.get(region, DREAME_CLOUD_HOSTS["eu"])
+        self._tenant_id: str = str(config.get("tenant_id") or DREAME_DEFAULT_TENANT_ID)
+        self._refresh_token: str | None = config.get("refresh_token")
 
     @property
     def _is_local(self) -> bool:
@@ -150,6 +159,10 @@ class DreameAdapter(BaseApplianceAdapter):
     def _headers(self) -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self._token or ''}",
+            "Dreame-Auth": f"bearer {self._token or ''}",
+            "Tenant-Id": self._tenant_id,
+            "User-Agent": DREAME_USER_AGENT,
+            "dreame-meta": DREAME_META,
             "Accept": "application/json",
         }
 
@@ -203,17 +216,36 @@ class DreameAdapter(BaseApplianceAdapter):
                 return None
             raise AdapterAuthError("Dreame requires username and password or token")
 
+        password_hash = hashlib.md5(
+            (password + DREAME_PASSWORD_SALT).encode("utf-8")
+        ).hexdigest()
+        auth_headers = {
+            "Authorization": DREAME_AUTH_BASIC,
+            "Tenant-Id": self._tenant_id,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": DREAME_USER_AGENT,
+            "dreame-meta": DREAME_META,
+            "Accept": "application/json",
+        }
+
         try:
             async with self.session.post(
                 f"{self._base_url}/dreame-auth/oauth/token",
+                headers=auth_headers,
                 data={
                     "grant_type": "password",
+                    "scope": "all",
+                    "platform": "ANDROID",
+                    "type": "account",
                     "username": username,
-                    "password": password,
+                    "password": password_hash,
                 },
             ) as resp:
-                if resp.status in (401, 403):
-                    raise AdapterAuthError("Invalid Dreame credentials")
+                if resp.status in (400, 401, 403):
+                    text = await resp.text()
+                    raise AdapterAuthError(
+                        f"Invalid Dreame credentials (HTTP {resp.status}): {text[:200]}"
+                    )
                 if resp.status >= 400:
                     raise AdapterConnectionError(f"Dreame auth failed ({resp.status})")
                 data = await resp.json()
@@ -224,7 +256,16 @@ class DreameAdapter(BaseApplianceAdapter):
         if not token:
             raise AdapterAuthError("Dreame auth response missing access_token")
         self._token = token
-        return {CONF_TOKEN: token}
+        if data.get("tenant_id"):
+            self._tenant_id = str(data["tenant_id"])
+        if data.get("refresh_token"):
+            self._refresh_token = str(data["refresh_token"])
+        result: dict[str, Any] = {CONF_TOKEN: token}
+        if self._refresh_token:
+            result["refresh_token"] = self._refresh_token
+        if self._tenant_id != DREAME_DEFAULT_TENANT_ID:
+            result["tenant_id"] = self._tenant_id
+        return result
 
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
         payload = await self._cloud_request("POST", "/dreame-user-iot/iotuserbind/device/listV2", {})
@@ -360,7 +401,6 @@ class DreameAdapter(BaseApplianceAdapter):
             child_lock=bool(child_lock_raw) if child_lock_raw is not None else None,
             supported_programs=list(SUCTION_LEVELS.values()),
             supported_options={
-                "suction": list(SUCTION_LEVELS.values()),
                 "suction_level": list(SUCTION_LEVELS.values()),
                 "water_level": list(WATER_LEVELS.values()),
                 "cleaning_mode": list(CLEANING_MODES.values()),

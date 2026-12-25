@@ -141,4 +141,12 @@ class BaseApplianceAdapter(ABC):
             return ApplianceCategory.ROBOT_VACUUM
         if any(k in val for k in ("air", "purifier", "humidifier", "dehumidifier", "fan", "dyson", "ac", "ap")):
             return ApplianceCategory.AIR_TREATMENT
+        if any(k in val for k in ("projector", "beamer", "pjlink", "videoproject")):
+            return ApplianceCategory.PROJECTOR
+        if any(k in val for k in ("avr", "receiver", "ampli", "onkyo", "denon", "marantz", "pioneer", "integra", "homecinema")):
+            return ApplianceCategory.AVR
+        if any(k in val for k in ("speaker", "soundbar", "sonos", "devialet", "phantom", "dione", "mania", "musiccast", "heos", "audio", "hifi")):
+            return ApplianceCategory.AUDIO
+        if any(k in val for k in ("oic.d.tv", "television", "bravia", "webos", "smarttv", "qled", "oled", "uhd", "tv")):
+            return ApplianceCategory.TV
         return ApplianceCategory.OTHER

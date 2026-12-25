@@ -2,9 +2,17 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+import base64
+import datetime as dt
+import hashlib
+import json
+import secrets
+from typing import Any, cast
 
 import aiohttp
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 
 from ..const import (
     CMD_PAUSE,
@@ -25,8 +33,44 @@ from ..const import (
 from ..models import ApplianceAlert, ApplianceCategory, ApplianceDevice, ConsumableItem
 from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 
-CONNECTLIFE_API_BASE = "https://api.connectlife.io"
 CONNECTLIFE_GIGYA_URL = "https://accounts.eu1.gigya.com/accounts.login"
+CONNECTLIFE_GIGYA_JWT_URL = "https://accounts.eu1.gigya.com/accounts.getJWT"
+CONNECTLIFE_GIGYA_API_KEY = "4_yhTWQmHFpZkQZDSV1uV-_A"
+CONNECTLIFE_OAUTH_AUTHORIZE_URL = "https://oauth.hijuconn.com/oauth/authorize"
+CONNECTLIFE_OAUTH_TOKEN_URL = "https://oauth.hijuconn.com/oauth/token"
+CONNECTLIFE_OAUTH_CLIENT_ID = "5065059336212"
+CONNECTLIFE_OAUTH_CLIENT_SECRET = (
+    "07swfKgvJhC3ydOUS9YV_SwVz0i4LKqlOLGNUukYHVMsJRF1b-iWeUGcNlXyYCeK"
+)
+CONNECTLIFE_OAUTH_REDIRECT_URI = (
+    "https://api.connectlife.io/swagger/oauth2-redirect.html"
+)
+CONNECTLIFE_GATEWAY_BASE = "https://clife-eu-gateway.hijuconn.com"
+CONNECTLIFE_DEVICE_LIST_URL = (
+    f"{CONNECTLIFE_GATEWAY_BASE}/clife-svc/pu/get_device_status_list"
+)
+CONNECTLIFE_UPDATE_URL = f"{CONNECTLIFE_GATEWAY_BASE}/device/pu/property/set"
+CONNECTLIFE_APP_ID = "47110565134383"
+CONNECTLIFE_APP_SECRET = (
+    "yOzhz6junYno-nmULM3Wr7PU_dpSZN22ZdluvVWZ4uW5ZwwG8fIGCHTbrhcnU-iv"
+)
+CONNECTLIFE_SIGN_SUFFIX = "D9519A4B756946F081B7BB5B5E8D1197"
+CONNECTLIFE_GATEWAY_PUBLIC_KEY = cast(
+    RSAPublicKey,
+    serialization.load_pem_public_key(
+        b"-----BEGIN PUBLIC KEY-----\n"
+        b"MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyyWrNG6q475HIHu7sMVu\n"
+        b"vHof6vlgPeixmxa4EL/UsvVvHPz33NnWoQetQqit9TBNzUjMXw0KlY9PXM4iqHUU\n"
+        b"U+dSyNDq1jZWIiJ2C2FccppswJtIKL3NRMFvT9PFh6NlP/4FUcQKojgKFbF7Kacc\n"
+        b"JPKYHlwaO7qgoIjLxAHlSOXGpucJcOkPzT2EqsSVnW8sn8kenvNmghXDayhgxsh6\n"
+        b"AyxK4kehJplEnmX/iYCfNoFXknGcLqFWYccgBz3fybvx30C/0IgU1980L8QsUAv5\n"
+        b"esZmN8ugnbRgLRxKRlkQQLxQAiZMZdKTAx665YflT3YMHJvEFE8c2XFgoxHzSMc4\n"
+        b"BwIDAQAB\n"
+        b"-----END PUBLIC KEY-----\n"
+    ),
+)
+GIGYA_PENDING_REGISTRATION = 206001
+GATEWAY_INVALID_ACCESS_TOKEN = 100026
 
 _CONNECTLIFE_STATUS_MAP: dict[str, str] = {
     "0": "idle",
@@ -80,13 +124,48 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
             "Authorization": f"Bearer {self.config.get(CONF_TOKEN, '')}",
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "User-Agent": "domolink-electromenager/1.2",
         }
+
+    @staticmethod
+    def _sign_gateway_request(payload: dict[str, Any]) -> str:
+        """Sign HijuConn gateway payload with SHA-256 + RSA PKCS1v15."""
+        unsigned_items: list[str] = []
+        for key in sorted(k for k in payload if k != "sign"):
+            value = payload[key]
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, separators=(",", ":"))
+            unsigned_items.append(f"{key}={value}")
+        digest = hashlib.sha256(
+            f"{'&'.join(unsigned_items)}{CONNECTLIFE_SIGN_SUFFIX}".encode()
+        ).digest()
+        encrypted = CONNECTLIFE_GATEWAY_PUBLIC_KEY.encrypt(
+            digest, padding.PKCS1v15()
+        )
+        return base64.b64encode(encrypted).decode()
+
+    def _gateway_request_data(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Build signed HijuConn gateway request payload."""
+        request_data: dict[str, Any] = {
+            "accessToken": self.config.get(CONF_TOKEN, ""),
+            "appId": CONNECTLIFE_APP_ID,
+            "appSecret": CONNECTLIFE_APP_SECRET,
+            "languageId": "1",
+            "randStr": secrets.token_hex(16),
+            "timeStamp": str(int(dt.datetime.now().timestamp() * 1000)),
+            "timezone": "1.0",
+            "version": "5.0",
+        }
+        request_data.update(payload)
+        request_data["sign"] = self._sign_gateway_request(request_data)
+        return request_data
 
     async def _request(
         self,
         method: str,
         path_or_url: str,
         *,
+        params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
@@ -94,12 +173,13 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
         url = (
             path_or_url
             if path_or_url.startswith("http")
-            else f"{CONNECTLIFE_API_BASE}{path_or_url}"
+            else f"{CONNECTLIFE_GATEWAY_BASE}{path_or_url}"
         )
         try:
             async with self.session.request(
                 method,
                 url,
+                params=params,
                 json=json_body,
                 data=data,
                 headers=headers if headers is not None else self._headers(),
@@ -124,35 +204,115 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
         username = self.config.get(CONF_USERNAME)
         password = self.config.get(CONF_PASSWORD)
         if username and password and not self.config.get(CONF_TOKEN):
+            api_key = self.config.get("gigya_api_key") or CONNECTLIFE_GIGYA_API_KEY
             gigya_resp = await self._request(
                 "POST",
                 CONNECTLIFE_GIGYA_URL,
                 data={
                     "loginID": username,
                     "password": password,
-                    "apiKey": self.config.get("gigya_api_key", ""),
+                    "APIKey": api_key,
                 },
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
-            if gigya_resp.get("errorCode", 0) != 0:
+            error_code = gigya_resp.get("errorCode", 0)
+            if error_code != 0:
+                if error_code == GIGYA_PENDING_REGISTRATION:
+                    raise AdapterAuthError(
+                        "ConnectLife account requires accepting updated Terms & Conditions in the mobile app"
+                    )
                 raise AdapterAuthError(
                     f"ConnectLife Gigya login failed: {gigya_resp.get('errorMessage', 'unknown')}"
                 )
-            token = (
-                gigya_resp.get("sessionInfo", {}).get("sessionToken")
+            uid = gigya_resp.get("UID")
+            session_info = gigya_resp.get("sessionInfo") or {}
+            login_token = (
+                session_info.get("cookieValue")
+                or session_info.get("sessionToken")
                 or gigya_resp.get("access_token")
             )
-            if not token:
+            if not login_token:
                 raise AdapterAuthError("ConnectLife Gigya login returned no token")
-            self.config[CONF_TOKEN] = token
-            return {CONF_TOKEN: token}
+
+            # Exchange Gigya session -> JWT -> HijuConn OAuth2 authorization code -> access_token
+            if uid:
+                jwt_resp = await self._request(
+                    "POST",
+                    CONNECTLIFE_GIGYA_JWT_URL,
+                    data={"APIKey": api_key, "login_token": login_token},
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                id_token = jwt_resp.get("id_token")
+                if not id_token:
+                    raise AdapterAuthError("ConnectLife Gigya getJWT returned no id_token")
+
+                auth_resp = await self._request(
+                    "POST",
+                    CONNECTLIFE_OAUTH_AUTHORIZE_URL,
+                    json_body={
+                        "client_id": CONNECTLIFE_OAUTH_CLIENT_ID,
+                        "redirect_uri": CONNECTLIFE_OAUTH_REDIRECT_URI,
+                        "idToken": id_token,
+                        "response_type": "code",
+                        "thirdType": "CDC",
+                        "thirdClientId": uid,
+                    },
+                    headers={"Content-Type": "application/json"},
+                )
+                code = auth_resp.get("code")
+                if not code:
+                    raise AdapterAuthError("ConnectLife OAuth authorize returned no code")
+
+                token_resp = await self._request(
+                    "POST",
+                    CONNECTLIFE_OAUTH_TOKEN_URL,
+                    data={
+                        "client_id": CONNECTLIFE_OAUTH_CLIENT_ID,
+                        "client_secret": CONNECTLIFE_OAUTH_CLIENT_SECRET,
+                        "redirect_uri": CONNECTLIFE_OAUTH_REDIRECT_URI,
+                        "grant_type": "authorization_code",
+                        "code": code,
+                    },
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                token = token_resp.get("access_token")
+                if not token:
+                    raise AdapterAuthError("ConnectLife OAuth token response missing access_token")
+                self.config[CONF_TOKEN] = token
+                result: dict[str, Any] = {CONF_TOKEN: token}
+                if token_resp.get("refresh_token"):
+                    self.config["refresh_token"] = token_resp["refresh_token"]
+                    result["refresh_token"] = token_resp["refresh_token"]
+                return result
+
+            self.config[CONF_TOKEN] = login_token
+            return {CONF_TOKEN: login_token}
         if not self.config.get(CONF_TOKEN):
             raise AdapterAuthError("Missing ConnectLife credentials or token")
         return None
 
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
-        resp = await self._request("GET", "/api/v1/appliance")
-        raw_list = resp.get("appliances") or resp.get("data") or []
+        resp = await self._request(
+            "GET",
+            CONNECTLIFE_DEVICE_LIST_URL,
+            params=self._gateway_request_data({}),
+        )
+        gateway_resp = resp.get("response")
+        if isinstance(gateway_resp, dict):
+            result_code = gateway_resp.get("resultCode")
+            if result_code not in (0, "0", None):
+                error_code = gateway_resp.get("errorCode")
+                error_desc = gateway_resp.get("errorDesc") or "Unknown gateway error"
+                if error_code == GATEWAY_INVALID_ACCESS_TOKEN:
+                    raise AdapterAuthError(
+                        f"ConnectLife gateway token rejected: {error_desc}"
+                    )
+                raise AdapterConnectionError(
+                    f"ConnectLife gateway error {error_code}: {error_desc}"
+                )
+            raw_list = gateway_resp.get("deviceList") or []
+        else:
+            raw_list = resp.get("appliances") or resp.get("data") or []
         return [self.normalize_appliance(raw) for raw in raw_list]
 
     def normalize_appliance(self, raw: dict[str, Any]) -> ApplianceDevice:
@@ -353,6 +513,8 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
 
         await self._request(
             "POST",
-            f"/api/v1/appliance/{appliance_id}/properties",
-            json_body={"properties": props},
+            CONNECTLIFE_UPDATE_URL,
+            json_body=self._gateway_request_data(
+                {"puid": appliance_id, "properties": props}
+            ),
         )

@@ -33,17 +33,23 @@
           "otp_code": "Code 2FA / OTP (optionnel)",
           "use_local": "Privilégier la connexion locale"
         }
+      },
+      "device_auth": {
+        "title": "Autorisation {brand}",
+        "description": "Ouvrez le lien ci-dessous dans votre navigateur, connectez-vous et autorisez l'accès :\n\n{verification_uri}\n\nCode de vérification : **{user_code}**\n\nUne fois l'autorisation validée dans votre navigateur, cliquez sur Valider."
       }
     },
     "error": {
       "invalid_auth": "Authentification refusée. Vérifiez vos identifiants ou jetons.",
+      "authorization_pending": "Autorisation en attente : validez d'abord la connexion dans votre navigateur via le lien affiché, puis cliquez à nouveau sur Valider.",
       "cannot_connect": "Impossible de joindre le service ou l'appareil.",
       "no_devices_found": "Aucun appareil compatible détecté en local. Sélectionnez la marque manuellement ci-dessous.",
       "unknown": "Erreur inattendue lors de la connexion."
     },
     "abort": {
       "already_configured": "Ce compte ou cet appareil est déjà configuré.",
-      "not_supported": "Appareil non pris en charge."
+      "not_supported": "Appareil non pris en charge.",
+      "reauth_successful": "Ré-authentification réussie."
     }
   },
   "options": {

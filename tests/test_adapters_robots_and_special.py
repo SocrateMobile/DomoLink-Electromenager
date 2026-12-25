@@ -470,6 +470,42 @@ def test_dreame_miot_normalization_and_commands() -> None:
     asyncio.run(_run())
 
 
+def test_dreame_oauth_password_hash_and_headers() -> None:
+    import hashlib
+
+    session = _make_session(
+        [
+            _FakeResponse(
+                200,
+                {
+                    "access_token": "dr-access-1",
+                    "refresh_token": "dr-refresh-1",
+                    "tenant_id": "000000",
+                },
+            )
+        ]
+    )
+    adapter = DreameAdapter(
+        session, {"username": "user@example.com", "password": "my-secret"}, "e_dr_auth"
+    )
+    res = asyncio.run(adapter.async_authenticate())
+    assert res == {"token": "dr-access-1", "refresh_token": "dr-refresh-1"}
+    call_kwargs = session.post.call_args.kwargs
+    assert call_kwargs["headers"]["Authorization"].startswith("Basic ")
+    assert call_kwargs["headers"]["Tenant-Id"] == "000000"
+    assert call_kwargs["data"]["grant_type"] == "password"
+    assert call_kwargs["data"]["platform"] == "ANDROID"
+    expected_pw = hashlib.md5(b"my-secretRAylYC%fmSKp7%Tq").hexdigest()
+    assert call_kwargs["data"]["password"] == expected_pw
+
+    err_session = _make_session([_FakeResponse(400, {"error": "invalid_grant"})])
+    err_adapter = DreameAdapter(
+        err_session, {"username": "u", "password": "bad"}, "e_dr_400"
+    )
+    with pytest.raises(AdapterAuthError, match="HTTP 400"):
+        asyncio.run(err_adapter.async_authenticate())
+
+
 # ---------------------------------------------------------------------------
 # 6. Roborock
 # ---------------------------------------------------------------------------
@@ -762,7 +798,7 @@ def test_adapter_registry_all_19_brands() -> None:
         adapters_pkg = importlib.import_module(pkg)
         importlib.reload(adapters_pkg)
         assert set(adapters_pkg.ADAPTER_REGISTRY.keys()) == set(BRANDS.keys())
-        assert len(adapters_pkg.ADAPTER_REGISTRY) == 19
+        assert len(adapters_pkg.ADAPTER_REGISTRY) == 41
 
         session = _make_session()
         for brand_key in BRANDS:

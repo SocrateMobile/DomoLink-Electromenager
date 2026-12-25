@@ -41,6 +41,37 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+_STRING_FIELDS = {
+    CONF_API_KEY,
+    CONF_CLIENT_ID,
+    CONF_CLIENT_SECRET,
+    CONF_HOST,
+    CONF_LOCAL_KEY,
+    CONF_OTP_CODE,
+    CONF_PASSWORD,
+    CONF_REFRESH_TOKEN,
+    CONF_REGION,
+    CONF_TOKEN,
+    CONF_USERNAME,
+}
+
+
+def _clean_user_input(user_input: dict[str, Any]) -> dict[str, Any]:
+    """Strip whitespace from string credentials and normalize optional local host."""
+    cleaned: dict[str, Any] = {}
+    for key, val in user_input.items():
+        if key in _STRING_FIELDS and isinstance(val, str):
+            val = val.strip()
+            if key == CONF_REGION:
+                val = val.lower() or DEFAULT_REGION
+        cleaned[key] = val
+
+    # Prevent local TLS connection attempts when local mode is explicitly disabled
+    if cleaned.get(CONF_USE_LOCAL) is False:
+        cleaned[CONF_HOST] = ""
+
+    return cleaned
+
 
 def _build_auth_schema(brand: str, defaults: dict[str, Any] | None = None) -> vol.Schema:
     """Build step 2 authentication schema based on brand metadata."""
@@ -130,6 +161,9 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
         self._brand: str | None = None
         self._prefill: dict[str, Any] = {}
         self._discovered: list[Any] = []
+        self._reauth_entry: ConfigEntry | None = None
+        self._pending_config: dict[str, Any] = {}
+        self._device_flow: dict[str, Any] = {}
 
     def _is_brand_or_host_configured(self, brand: str, host: str) -> bool:
         """Return True if this host or a cloud account for this brand is already configured."""
@@ -267,42 +301,66 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
 
         errors: dict[str, str] = {}
         brand_meta = BRANDS[self._brand]
+        cleaned_input = _clean_user_input(user_input) if user_input is not None else None
 
-        if user_input is not None:
-            config = {CONF_BRAND: self._brand, **user_input}
+        if cleaned_input is not None:
+            config = {CONF_BRAND: self._brand, **cleaned_input}
             from .adapters import create_adapter  # noqa: PLC0415
 
             session = async_get_clientsession(self.hass)
             adapter = create_adapter(self._brand, session, config, "config_flow")
-            try:
-                updated_fields = await adapter.async_authenticate()
-            except AdapterAuthError as err:
-                _LOGGER.warning("Authentication failed for %s: %s", self._brand, err)
-                errors["base"] = "invalid_auth"
-            except AdapterConnectionError as err:
-                _LOGGER.warning("Connection error for %s: %s", self._brand, err)
-                errors["base"] = "cannot_connect"
-            except Exception:  # pragma: no cover - defensive
-                _LOGGER.exception("Unexpected error authenticating %s", self._brand)
-                errors["base"] = "unknown"
-            finally:
+
+            # Simplified OAuth2 Device Flow for Home Connect when NO OAuth2 token is provided
+            if (
+                self._brand == "home_connect"
+                and config.get(CONF_CLIENT_ID)
+                and not config.get(CONF_TOKEN)
+                and not config.get(CONF_REFRESH_TOKEN)
+                and not config.get(CONF_USE_LOCAL)
+                and hasattr(adapter, "async_start_device_flow")
+            ):
                 try:
-                    await adapter.async_close()
+                    self._device_flow = await adapter.async_start_device_flow()
+                    self._pending_config = config
+                    return await self.async_step_device_auth()
+                except AdapterAuthError as err:
+                    _LOGGER.warning("Device flow init failed for %s: %s", self._brand, err)
+                    errors["base"] = "invalid_auth"
+                except AdapterConnectionError as err:
+                    _LOGGER.warning("Device flow connection error for %s: %s", self._brand, err)
+                    errors["base"] = "cannot_connect"
                 except Exception:  # pragma: no cover - defensive
-                    pass
+                    _LOGGER.exception("Unexpected error starting device flow for %s", self._brand)
+                    errors["base"] = "unknown"
+                finally:
+                    try:
+                        await adapter.async_close()
+                    except Exception:  # pragma: no cover - defensive
+                        pass
+            else:
+                try:
+                    updated_fields = await adapter.async_authenticate()
+                except AdapterAuthError as err:
+                    _LOGGER.warning("Authentication failed for %s: %s", self._brand, err)
+                    errors["base"] = "invalid_auth"
+                except AdapterConnectionError as err:
+                    _LOGGER.warning("Connection error for %s: %s", self._brand, err)
+                    errors["base"] = "cannot_connect"
+                except Exception:  # pragma: no cover - defensive
+                    _LOGGER.exception("Unexpected error authenticating %s", self._brand)
+                    errors["base"] = "unknown"
+                finally:
+                    try:
+                        await adapter.async_close()
+                    except Exception:  # pragma: no cover - defensive
+                        pass
 
-            if not errors:
-                if updated_fields:
-                    config.update(updated_fields)
-                account_or_host = _extract_account_or_host(config)
-                unique_id = f"{self._brand}_{account_or_host}"
-                await self.async_set_unique_id(unique_id)
-                self._abort_if_unique_id_configured()
+                if not errors:
+                    if updated_fields:
+                        config.update(updated_fields)
+                    return await self._async_finish_entry(config)
 
-                title = f"{brand_meta['short']} ({account_or_host})"
-                return self.async_create_entry(title=title, data=config)
-
-        defaults = {**self._prefill, **(user_input or {})}
+        defaults = {**self._prefill, **(cleaned_input or {})}
         return self.async_show_form(
             step_id="auth",
             data_schema=_build_auth_schema(self._brand, defaults),
@@ -313,6 +371,96 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
                 "register_url": str(brand_meta.get("auth_url", "")),
             },
         )
+
+    async def _async_finish_entry(self, config: dict[str, Any]) -> FlowResult:
+        """Create a new entry or update+reload an existing entry during reauth."""
+        assert self._brand is not None
+        brand_meta = BRANDS[self._brand]
+        if self._reauth_entry is not None:
+            self.hass.config_entries.async_update_entry(self._reauth_entry, data=config)
+            await self.hass.config_entries.async_reload(self._reauth_entry.entry_id)
+            return self.async_abort(reason="reauth_successful")
+
+        account_or_host = _extract_account_or_host(config)
+        unique_id = f"{self._brand}_{account_or_host}"
+        await self.async_set_unique_id(unique_id)
+        self._abort_if_unique_id_configured()
+
+        title = f"{brand_meta['short']} ({account_or_host})"
+        return self.async_create_entry(title=title, data=config)
+
+    async def async_step_device_auth(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Step 2b: OAuth2 Device Flow confirmation (e.g. Home Connect without script)."""
+        if self._brand is None or not self._device_flow:
+            return await self.async_step_user()
+
+        errors: dict[str, str] = {}
+        brand_meta = BRANDS[self._brand]
+
+        if user_input is not None:
+            from .adapters import create_adapter  # noqa: PLC0415
+
+            session = async_get_clientsession(self.hass)
+            config = dict(self._pending_config)
+            adapter = create_adapter(self._brand, session, config, "config_flow")
+            try:
+                tokens = await adapter.async_poll_device_flow(
+                    str(self._device_flow["device_code"])
+                )
+            except AdapterAuthError as err:
+                _LOGGER.warning("Device flow auth failed for %s: %s", self._brand, err)
+                errors["base"] = "invalid_auth"
+                tokens = None
+            except AdapterConnectionError as err:
+                _LOGGER.warning("Device flow connection error for %s: %s", self._brand, err)
+                errors["base"] = "cannot_connect"
+                tokens = None
+            except Exception:  # pragma: no cover - defensive
+                _LOGGER.exception("Unexpected error polling device flow for %s", self._brand)
+                errors["base"] = "unknown"
+                tokens = None
+            finally:
+                try:
+                    await adapter.async_close()
+                except Exception:  # pragma: no cover - defensive
+                    pass
+
+            if not errors:
+                if tokens:
+                    config.update(tokens)
+                    return await self._async_finish_entry(config)
+                errors["base"] = "authorization_pending"
+
+        return self.async_show_form(
+            step_id="device_auth",
+            data_schema=vol.Schema({}),
+            errors=errors,
+            description_placeholders={
+                "brand": str(brand_meta["name"]),
+                "verification_uri": str(
+                    self._device_flow.get("verification_uri_complete")
+                    or self._device_flow.get("verification_uri", "")
+                ),
+                "user_code": str(self._device_flow.get("user_code", "")),
+            },
+        )
+
+    async def async_step_reauth(
+        self, entry_data: dict[str, Any]
+    ) -> FlowResult:
+        """Handle re-authentication when credentials or OAuth tokens expire."""
+        entry_id = self.context.get("entry_id")
+        if entry_id:
+            self._reauth_entry = self.hass.config_entries.async_get_entry(entry_id)
+        self._brand = str(entry_data.get(CONF_BRAND) or "")
+        self._prefill = {
+            k: v
+            for k, v in entry_data.items()
+            if k not in (CONF_TOKEN, CONF_PASSWORD)
+        }
+        return await self.async_step_auth()
 
     @staticmethod
     @callback

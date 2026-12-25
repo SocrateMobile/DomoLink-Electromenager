@@ -23,7 +23,31 @@ const BRAND_COLORS = {
   ecovacs: "#0072ce",
   eufy_clean: "#00a9e0",
   narwal: "#38b2ac",
+  onkyo: "#111827",
+  denon: "#b91c1c",
+  sonos: "#0f172a",
+  devialet: "#d97706",
+  yamaha: "#4f46e5",
+  pjlink: "#7c3aed",
+  lg_webos: "#a50034",
+  sony_bravia: "#1d4ed8",
+  wiim: "#0284c7",
+  bluos: "#2563eb",
+  kef: "#0f766e",
+  focal_naim: "#dc2626",
+  bose: "#334155",
+  bang_olufsen: "#78716c",
+  philips_tv: "#0b5ed7",
+  roku: "#6d28d9",
+  kodi: "#0ea5e9",
+  cambridge_audio: "#0f172a",
+  sennheiser: "#0284c7",
+  panasonic_tv: "#1e40af",
+  google_cast: "#2563eb",
+  spotify: "#1db954",
 };
+
+const MULTIMEDIA_CATEGORIES = new Set(["tv", "projector", "avr", "audio"]);
 
 const CATEGORY_LABELS = {
   laundry: "Lavage & Séchage",
@@ -33,6 +57,10 @@ const CATEGORY_LABELS = {
   coffee: "Café & Boissons",
   robot_vacuum: "Robots Aspirateurs",
   air_treatment: "Traitement de l'air",
+  tv: "TV & Écrans",
+  projector: "Vidéoprojecteurs",
+  avr: "Amplis & Home-Cinéma",
+  audio: "Audio & Enceintes Hi-Fi",
   other: "Autres appareils",
 };
 
@@ -141,6 +169,36 @@ function getCategorySvg(category, accent = "#38bdf8") {
         <ellipse cx="32" cy="24" rx="7" ry="11" stroke="${accent}" stroke-width="2.2"/>
         <path d="M10 22c4-3 7 3 11 0M43 28c4-3 7 3 11 0M11 36c3-2 6 2 9 0" stroke="${accent}" stroke-width="1.8" stroke-linecap="round"/>
         <circle cx="32" cy="46" r="2.2" fill="${accent}"/>
+      </svg>`;
+    case "tv":
+      return `<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <rect x="6" y="12" width="52" height="34" rx="4" stroke="currentColor" stroke-width="2.5" fill="rgba(15,23,42,0.55)"/>
+        <rect x="11" y="17" width="42" height="24" rx="2" stroke="${accent}" stroke-width="1.8"/>
+        <path d="M24 52h16M32 46v6" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+      </svg>`;
+    case "projector":
+      return `<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <rect x="8" y="22" width="48" height="22" rx="5" stroke="currentColor" stroke-width="2.5" fill="rgba(15,23,42,0.55)"/>
+        <circle cx="42" cy="33" r="7" stroke="${accent}" stroke-width="2.2"/>
+        <circle cx="42" cy="33" r="2.5" fill="${accent}"/>
+        <line x1="15" y1="29" x2="26" y2="29" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        <line x1="15" y1="35" x2="26" y2="35" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        <path d="M16 44v4M48 44v4" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+      </svg>`;
+    case "avr":
+      return `<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <rect x="6" y="18" width="52" height="28" rx="4" stroke="currentColor" stroke-width="2.5" fill="rgba(15,23,42,0.55)"/>
+        <rect x="20" y="24" width="24" height="10" rx="2" stroke="${accent}" stroke-width="1.8"/>
+        <circle cx="13" cy="32" r="3.5" stroke="currentColor" stroke-width="2"/>
+        <circle cx="51" cy="32" r="3.5" stroke="${accent}" stroke-width="2"/>
+        <path d="M24 40h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </svg>`;
+    case "audio":
+      return `<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <rect x="16" y="8" width="32" height="48" rx="7" stroke="currentColor" stroke-width="2.5" fill="rgba(15,23,42,0.55)"/>
+        <circle cx="32" cy="21" r="5" stroke="${accent}" stroke-width="2"/>
+        <circle cx="32" cy="40" r="10" stroke="${accent}" stroke-width="2.4"/>
+        <circle cx="32" cy="40" r="3" fill="${accent}"/>
       </svg>`;
     default:
       return `<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -325,6 +383,12 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     const q = this._searchQuery.trim().toLowerCase();
 
     return appliances.filter((a) => {
+      if (this._quickFilter === "appliances" && MULTIMEDIA_CATEGORIES.has(a.category)) {
+        return false;
+      }
+      if (this._quickFilter === "multimedia" && !MULTIMEDIA_CATEGORIES.has(a.category)) {
+        return false;
+      }
       if (this._quickFilter === "active" && !ACTIVE_STATES.has(a.state)) {
         return false;
       }
@@ -1220,6 +1284,8 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
 
           <div class="filter-pills">
             <button class="pill ${this._quickFilter === "all" ? "active" : ""}" data-qfilter="all">Tous</button>
+            <button class="pill ${this._quickFilter === "appliances" ? "active" : ""}" data-qfilter="appliances">Électroménager</button>
+            <button class="pill ${this._quickFilter === "multimedia" ? "active" : ""}" data-qfilter="multimedia">🎬 Multimédia</button>
             <button class="pill ${this._quickFilter === "active" ? "active" : ""}" data-qfilter="active">En cours</button>
             <button class="pill ${this._quickFilter === "alerts" ? "active" : ""}" data-qfilter="alerts">Alertes</button>
           </div>
