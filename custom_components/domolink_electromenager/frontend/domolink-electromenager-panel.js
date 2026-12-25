@@ -231,6 +231,10 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
 
     this._selectedUid = null;
     this._modalTab = "control"; // "control" | "telemetry" | "consumables" | "energy"
+    this._scanOpen = false;
+    this._scanning = false;
+    this._scanResults = [];
+    this._scanError = null;
     this._toast = null;
     this._toastTimer = null;
     this._lastUpdated = null;
@@ -376,6 +380,38 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
       this.render();
     }, 4000);
     this.render();
+  }
+
+  _openAddHubFlow() {
+    this._scanOpen = false;
+    this.render();
+    const targetUrl = "/config/integrations/dashboard/add?domain=domolink_electromenager";
+    window.history.pushState(null, "", targetUrl);
+    window.dispatchEvent(new Event("location-changed"));
+  }
+
+  async openNetworkScan() {
+    this._scanOpen = true;
+    this._scanning = true;
+    this._scanError = null;
+    this._scanResults = [];
+    this.render();
+    if (!this._hass) {
+      this._scanning = false;
+      this.render();
+      return;
+    }
+    try {
+      const res = await this._hass.callWS({
+        type: "domolink_electromenager/scan_network",
+      });
+      this._scanResults = res?.devices || [];
+    } catch (err) {
+      this._scanError = err?.message || "Impossible de scanner le réseau local.";
+    } finally {
+      this._scanning = false;
+      this.render();
+    }
   }
 
   _getFilteredAppliances() {
@@ -1203,6 +1239,9 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
             </div>
           </div>
           <div class="header-actions">
+            <button class="btn" id="btn-scan" title="Scanner le réseau local et ajouter un hub">
+              <span class="${this._scanning ? "spin" : ""}">🔍</span> Scanner
+            </button>
             <button class="btn" id="btn-holiday" title="Activer le mode Vacances sur les réfrigérateurs compatibles">
               ✈️ Mode Vacances
             </button>
@@ -1332,6 +1371,7 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
       </div>
 
       ${selectedApp ? this._renderModal(selectedApp) : ""}
+      ${this._scanOpen ? this._renderScanModal() : ""}
       ${this._toast ? `<div class="toast ${esc(this._toast.type)}">${esc(this._toast.message)}</div>` : ""}
     `;
 
@@ -1430,6 +1470,56 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
           <div class="quick-actions">${quickBtnHtml}</div>
         </div>
       </article>
+    `;
+  }
+
+  _renderScanModal() {
+    const newCount = this._scanResults.filter((d) => !d.already_configured).length;
+    return `
+      <div class="modal-backdrop" id="scan-backdrop">
+        <div class="modal" role="dialog" aria-modal="true" style="max-width:640px">
+          <div class="modal-header">
+            <div class="modal-title-wrap">
+              <div class="modal-title">🔍 Scan réseau &amp; Ajouter un hub</div>
+              <div class="modal-sub">Autodécouverte locale mDNS / UDP (Électroménager &amp; Multimédia)</div>
+            </div>
+            <button class="close-btn" id="scan-close" aria-label="Fermer">✕</button>
+          </div>
+
+          <div class="modal-body">
+            ${this._scanError ? `<div class="banner-err">⚠️ ${esc(this._scanError)}</div>` : ""}
+            <div class="panel-box">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:8px;flex-wrap:wrap">
+                <h4 style="margin:0">Appareils détectés (${this._scanResults.length}${newCount > 0 ? ` • ${newCount} nouveau(x)` : ""})</h4>
+                <div style="display:flex;gap:8px">
+                  <button class="btn" id="btn-rescan" ${this._scanning ? "disabled" : ""}>
+                    <span class="${this._scanning ? "spin" : ""}">↻</span> Relancer le scan
+                  </button>
+                  <button class="btn btn-primary" id="btn-add-hub">➕ Ajouter un hub</button>
+                </div>
+              </div>
+
+              ${this._scanning
+                ? `<div style="padding:18px;text-align:center;color:#94a3b8">⏳ Scan du réseau local en cours (mDNS / UDP)…</div>`
+                : this._scanResults.length === 0
+                  ? `<div style="padding:14px;color:#94a3b8;font-size:0.88rem">Aucun nouvel appareil local détecté automatiquement. Cliquez sur <strong>➕ Ajouter un hub</strong> pour configurer une marque (cloud ou IP locale).</div>`
+                  : `<div style="display:grid;gap:10px">
+                      ${this._scanResults.map((d) => `
+                        <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.16);gap:10px">
+                          <div>
+                            <div style="font-weight:600;color:#f8fafc">${esc(d.name)}</div>
+                            <div style="font-size:0.8rem;color:#94a3b8">${esc(d.brand_name)} • ${esc(d.host)}:${esc(d.port)}</div>
+                          </div>
+                          ${d.already_configured
+                            ? `<span style="font-size:0.75rem;padding:4px 8px;border-radius:999px;background:rgba(52,211,153,0.15);color:#34d399">Déjà configuré</span>`
+                            : `<button class="btn btn-primary btn-scan-configure">Configurer</button>`}
+                        </div>
+                      `).join("")}
+                    </div>`}
+            </div>
+          </div>
+        </div>
+      </div>
     `;
   }
 
@@ -1739,7 +1829,24 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     const byUid = new Map(appliances.map((a) => [a.uid, a]));
 
     root.getElementById("btn-refresh")?.addEventListener("click", () => this.fetchDashboard());
+    root.getElementById("btn-scan")?.addEventListener("click", () => this.openNetworkScan());
     root.getElementById("btn-holiday")?.addEventListener("click", () => this.triggerHolidayMode());
+
+    root.getElementById("scan-close")?.addEventListener("click", () => {
+      this._scanOpen = false;
+      this.render();
+    });
+    root.getElementById("scan-backdrop")?.addEventListener("click", (e) => {
+      if (e.target.id === "scan-backdrop") {
+        this._scanOpen = false;
+        this.render();
+      }
+    });
+    root.getElementById("btn-rescan")?.addEventListener("click", () => this.openNetworkScan());
+    root.getElementById("btn-add-hub")?.addEventListener("click", () => this._openAddHubFlow());
+    root.querySelectorAll(".btn-scan-configure").forEach((btn) => {
+      btn.addEventListener("click", () => this._openAddHubFlow());
+    });
     root.getElementById("btn-toggle-maint")?.addEventListener("click", () => {
       this._maintenanceExpanded = !this._maintenanceExpanded;
       this.render();

@@ -185,6 +185,46 @@ async def ws_command(
     connection.send_result(msg["id"], {"ok": True})
 
 
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/scan_network",
+    }
+)
+@websocket_api.async_response
+async def ws_scan_network(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Scan local network (mDNS + UDP) for new appliances and multimedia hubs."""
+    from .discovery import async_discover_local_appliances  # noqa: PLC0415
+
+    configured_hosts: set[tuple[str, str]] = set()
+    try:
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            b = str((entry.data or {}).get("brand", ""))
+            h = str((entry.data or {}).get("host", "")).strip().lower()
+            if b and h:
+                configured_hosts.add((b, h))
+    except Exception:  # pragma: no cover - defensive for minimal mocks
+        pass
+
+    discovered = await async_discover_local_appliances(hass, timeout=2.5)
+    devices = [
+        {
+            "brand": dev.brand,
+            "brand_name": str(BRANDS.get(dev.brand, {}).get("name", dev.brand)),
+            "host": dev.host,
+            "port": dev.port,
+            "name": dev.name,
+            "service_type": dev.service_type,
+            "already_configured": (dev.brand, dev.host.lower()) in configured_hosts,
+        }
+        for dev in discovered
+    ]
+    connection.send_result(msg["id"], {"devices": devices})
+
+
 @callback
 def _async_register_ws_commands(hass: HomeAssistant) -> None:
     """Register WebSocket commands once per Home Assistant instance."""
@@ -193,6 +233,7 @@ def _async_register_ws_commands(hass: HomeAssistant) -> None:
         return
     websocket_api.async_register_command(hass, ws_get_dashboard)
     websocket_api.async_register_command(hass, ws_command)
+    websocket_api.async_register_command(hass, ws_scan_network)
     domain_data["ws_registered"] = True
 
 
