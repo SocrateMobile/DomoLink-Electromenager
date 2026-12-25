@@ -38,13 +38,11 @@ from ..const import (
 )
 from ..models import ApplianceCategory, ApplianceDevice
 from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
-from .multimedia import _bool_opt, _clean_host
+from .multimedia import _bool_opt, _clean_host, _vol_pct
 
 
 def _pct(params: dict[str, Any], default: int = 30) -> int:
-    vol = params.get("volume_level", params.get("volume_pct", params.get("volume", default)))
-    pct = int(round(float(vol) * 100)) if float(vol) <= 1.0 else int(round(float(vol)))
-    return max(0, min(100, pct))
+    return _vol_pct(params, default=default)
 
 
 def _decode_linkplay_hex(val: Any) -> str | None:

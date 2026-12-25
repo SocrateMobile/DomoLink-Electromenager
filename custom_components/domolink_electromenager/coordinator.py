@@ -15,6 +15,9 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .adapters.base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 from .const import (
+    CMD_SET_VOLUME,
+    CMD_VOLUME_DOWN,
+    CMD_VOLUME_UP,
     CONF_BRAND,
     CONF_POLL_INTERVAL,
     CONF_SHOW_SIDEBAR_PANEL,
@@ -136,10 +139,25 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
     ) -> None:
         """Execute a normalized command on an appliance and refresh immediately."""
         target_id = appliance_id
-        if self.data and appliance_id in self.data:
-            target_id = self.data[appliance_id].native_id
+        dev = self.data.get(appliance_id) if self.data else None
+        if dev is not None:
+            target_id = dev.native_id
 
-        await self.adapter.async_execute_command(target_id, command, params)
+        try:
+            await self.adapter.async_execute_command(target_id, command, params)
+        except ValueError:
+            if command in (CMD_VOLUME_UP, CMD_VOLUME_DOWN) and dev is not None:
+                cur_pct = dev.extra.get("volume_pct")
+                if cur_pct is None and dev.extra.get("volume_level") is not None:
+                    cur_pct = int(round(float(dev.extra["volume_level"]) * 100))
+                cur = int(cur_pct) if cur_pct is not None else 20
+                step = 3 if command == CMD_VOLUME_UP else -3
+                new_pct = max(0, min(100, cur + step))
+                await self.adapter.async_execute_command(
+                    target_id, CMD_SET_VOLUME, {"volume_pct": new_pct}
+                )
+            else:
+                raise
         await self.async_request_refresh()
 
     async def async_start_push_listener(self) -> None:

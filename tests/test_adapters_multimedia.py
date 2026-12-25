@@ -373,3 +373,74 @@ def test_more_multimedia_adapters_batch2() -> None:
     # 5. Cambridge Audio SMOIP class check
     ca = CambridgeAudioAdapter(_mock_session([]), {"host": "192.168.1.73"}, "e_ca")
     assert ca.brand_key == "cambridge_audio"
+
+
+def test_volume_safety_and_eiscp_framing() -> None:
+    """Prevent volume blasts: _vol_pct(1% != 100%), eISCP multi-chunk NRI, safe default volmax=80, step cmds."""
+    from custom_components.domolink_electromenager.adapters.multimedia import (
+        _vol_pct,
+        build_eiscp_packet,
+        extract_eiscp_frames,
+        parse_onkyo_nri_xml,
+    )
+    from custom_components.domolink_electromenager.const import (
+        CMD_VOLUME_DOWN,
+        CMD_VOLUME_UP,
+    )
+
+    # 1. volume_pct=1 MUST be 1%, NEVER 100%!
+    assert _vol_pct({"volume_pct": 1}) == 1
+    assert _vol_pct({"volume_pct": 25}) == 25
+    assert _vol_pct({"volume_level": 0.25}) == 25
+    assert _vol_pct({"volume_level": 1.0}) == 100
+    assert _vol_pct({"volume": 0.25}) == 25
+    assert _vol_pct({"volume": 1}) == 1
+    assert _vol_pct({"volume_pct": 25, "volume_level": 0.25}) == 25
+
+    # 2. Default Onkyo volmax when NRI fails MUST be conservative 80 (never 200)
+    fallback_profile = parse_onkyo_nri_xml("")
+    assert fallback_profile["main_volmax"] == 80
+    assert fallback_profile["zone2_volmax"] == 80
+
+    # 3. Multi-chunk 25 KB NRI XML frame must NOT be truncated mid-stream
+    big_xml = "<response><device><model>TX-NR656</model><zonelist><zone id='1' value='1' volmax='82'/></zonelist>" + (" " * 20000) + "</device></response>"
+    pkt = build_eiscp_packet(f"NRI{big_xml}")
+    part1, part2 = pkt[:8192], pkt[8192:]
+    frames1, rem1 = extract_eiscp_frames(part1)
+    assert frames1 == []
+    assert len(rem1) == len(part1)
+    frames2, rem2 = extract_eiscp_frames(rem1 + part2)
+    assert len(frames2) == 1
+    assert rem2 == b""
+    parsed = parse_onkyo_nri_xml(frames2[0][3:])
+    assert parsed["main_volmax"] == 82
+    assert "TX-NR656" in parsed["model"]
+
+    # 4. Onkyo native volume_up / volume_down & safe 25% scaling on 80-max amp
+    onkyo = OnkyoAdapter(_mock_session([]), {"host": "192.168.1.21"}, "e_onkyo")
+    sent: list[str] = []
+
+    async def _fake_cmd(cmd: str, expect_reply: bool = True):
+        sent.append(cmd)
+        return None
+
+    onkyo._eiscp_command = _fake_cmd  # type: ignore[method-assign]
+    asyncio.run(onkyo.async_execute_command("192.168.1.21", CMD_SET_VOLUME, {"volume_pct": 25}))
+    asyncio.run(onkyo.async_execute_command("192.168.1.21", CMD_VOLUME_UP))
+    asyncio.run(onkyo.async_execute_command("192.168.1.21", CMD_VOLUME_DOWN))
+    assert sent == ["MVL14", "MVLUP", "MVLDOWN"]  # 25% of 80 = 20 = 0x14 (not 0x32!)
+
+    # 5. Denon & Yamaha native volume_up / volume_down
+    denon_sess = _mock_session([_FakeResp(200, "OK"), _FakeResp(200, "OK")])
+    denon = DenonAdapter(denon_sess, {"host": "192.168.1.144"}, "e_denon")
+    asyncio.run(denon.async_execute_command("192.168.1.144", CMD_VOLUME_UP))
+    asyncio.run(denon.async_execute_command("192.168.1.144", CMD_VOLUME_DOWN))
+    assert denon_sess.get.call_args_list[0].args[0].endswith("?MVUP")
+    assert denon_sess.get.call_args_list[1].args[0].endswith("?MVDOWN")
+
+    yam_sess = _mock_session([_FakeResp(200, {"response_code": 0}), _FakeResp(200, {"response_code": 0})])
+    yam = YamahaAdapter(yam_sess, {"host": "192.168.1.50"}, "e_yam")
+    asyncio.run(yam.async_execute_command("192.168.1.50", CMD_VOLUME_UP))
+    asyncio.run(yam.async_execute_command("192.168.1.50", CMD_VOLUME_DOWN))
+    assert yam_sess.get.call_args_list[0].args[0].endswith("/main/setVolume?volume=up")
+    assert yam_sess.get.call_args_list[1].args[0].endswith("/main/setVolume?volume=down")

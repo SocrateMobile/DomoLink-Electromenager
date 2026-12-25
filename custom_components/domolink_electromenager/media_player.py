@@ -25,6 +25,8 @@ from .const import (
     CMD_SET_VOLUME,
     CMD_START,
     CMD_STOP,
+    CMD_VOLUME_DOWN,
+    CMD_VOLUME_UP,
     DOMAIN,
 )
 from .coordinator import DomoLinkElectroCoordinator
@@ -243,12 +245,10 @@ class DomoLinkMultimediaPlayer(DomoLinkElectroEntity, MediaPlayerEntity):
         )
 
     async def async_volume_up(self) -> None:
-        cur = self.volume_level or 0.0
-        await self.async_set_volume_level(min(1.0, round(cur + 0.05, 2)))
+        await self.coordinator.async_execute_command(self._appliance_uid, CMD_VOLUME_UP)
 
     async def async_volume_down(self) -> None:
-        cur = self.volume_level or 0.0
-        await self.async_set_volume_level(max(0.0, round(cur - 0.05, 2)))
+        await self.coordinator.async_execute_command(self._appliance_uid, CMD_VOLUME_DOWN)
 
     async def async_mute_volume(self, mute: bool) -> None:
         await self.coordinator.async_execute_command(

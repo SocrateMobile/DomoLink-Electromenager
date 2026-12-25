@@ -2286,7 +2286,8 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
           if (lbl) lbl.textContent = `${volSlider.value}%`;
         });
         volSlider.addEventListener("change", () => {
-          this.sendCommand(selectedApp, "set_volume", { volume: Number(volSlider.value) / 100 });
+          const pct = Math.max(0, Math.min(100, Math.round(Number(volSlider.value))));
+          this.sendCommand(selectedApp, "set_volume", { volume_pct: pct, volume_level: pct / 100 });
         });
       }
       root.querySelectorAll(".ctrl-numeric").forEach((slider) => {

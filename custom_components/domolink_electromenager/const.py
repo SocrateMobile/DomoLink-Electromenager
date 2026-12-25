@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "domolink_electromenager"
 NAME = "DomoLink Électroménager"
-VERSION = "1.2.1"
+VERSION = "1.5.2"
 
 PANEL_URL_PATH = "domolink-electromenager"
 PANEL_TITLE = "Électroménager"
@@ -518,6 +518,8 @@ CMD_DOCK_WASH_MOP = "dock_wash_mop"
 CMD_DOCK_DRY_MOP = "dock_dry_mop"
 CMD_RESET_CONSUMABLE = "reset_consumable"
 CMD_SET_VOLUME = "set_volume"
+CMD_VOLUME_UP = "volume_up"
+CMD_VOLUME_DOWN = "volume_down"
 CMD_SET_MUTE = "set_mute"
 CMD_SELECT_SOURCE = "select_source"
 CMD_NEXT_TRACK = "next_track"

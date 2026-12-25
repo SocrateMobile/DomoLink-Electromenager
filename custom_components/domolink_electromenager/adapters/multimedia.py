@@ -33,6 +33,8 @@ from ..const import (
     CMD_SET_ZONE,
     CMD_START,
     CMD_STOP,
+    CMD_VOLUME_DOWN,
+    CMD_VOLUME_UP,
     CONF_API_KEY,
     CONF_HOST,
     CONF_PORT,
@@ -52,9 +54,24 @@ def _clean_host(config: dict[str, Any]) -> str:
 
 
 def _vol_pct(params: dict[str, Any], default: int = 30) -> int:
-    vol = params.get("volume_level", params.get("volume_pct", params.get("volume", default)))
+    """Safely normalize volume parameters to an integer percentage [0, 100].
+
+    Avoids the classic ambiguity where integer ``volume_pct=1`` (1%) was
+    misinterpreted as ``1.0`` (100% full blast).
+    """
+    if "volume_pct" in params and params["volume_pct"] is not None:
+        return max(0, min(100, int(round(float(params["volume_pct"])))))
+    if "volume_level" in params and params["volume_level"] is not None:
+        fval = float(params["volume_level"])
+        pct = int(round(fval * 100)) if fval <= 1.0 else int(round(fval))
+        return max(0, min(100, pct))
+    vol = params.get("volume", default)
+    if vol is None:
+        return max(0, min(100, int(default)))
+    if isinstance(vol, float) and 0.0 <= vol <= 1.0:
+        return max(0, min(100, int(round(vol * 100))))
     fval = float(vol)
-    pct = int(round(fval * 100)) if fval <= 1.0 else int(round(fval))
+    pct = int(round(fval * 100)) if 0.0 < fval < 1.0 else int(round(fval))
     return max(0, min(100, pct))
 
 
@@ -141,23 +158,68 @@ def build_eiscp_packet(command: str) -> bytes:
     return header + iscp_msg
 
 
-def parse_eiscp_frames(raw: bytes) -> list[str]:
-    """Extract all ISCP payloads (without '!1' prefix and terminators) from a raw TCP buffer."""
+def extract_eiscp_frames(buf: bytes) -> tuple[list[str], bytes]:
+    """Extract all complete eISCP frames from a TCP stream buffer.
+
+    Uses the 16-byte ISCP header ``data_size`` so large multi-packet payloads
+    such as ``NRIQSTN`` XML (~20-40 KB) are never truncated mid-stream.
+    Returns ``(complete_payloads, trailing_incomplete_bytes)``.
+    """
     frames: list[str] = []
     pos = 0
-    while True:
-        idx = raw.find(b"!1", pos)
+    n = len(buf)
+    while pos < n:
+        hdr_idx = buf.find(b"ISCP", pos)
+        if hdr_idx != -1:
+            if hdr_idx + 16 > n:
+                return frames, buf[hdr_idx:]
+            _magic, hdr_size, data_size, _ver = struct.unpack(
+                ">4sIIB", buf[hdr_idx : hdr_idx + 13]
+            )
+            if hdr_size < 16 or data_size > 262144:
+                pos = hdr_idx + 4
+                continue
+            frame_end = hdr_idx + hdr_size + data_size
+            if frame_end > n:
+                return frames, buf[hdr_idx:]
+            body = buf[hdr_idx + hdr_size : frame_end]
+            bang = body.find(b"!1")
+            if bang != -1:
+                body = body[bang + 2 :]
+            payload = body.rstrip(b"\r\n\x1a\x00").decode("utf-8", errors="ignore").strip()
+            if payload:
+                frames.append(payload)
+            pos = frame_end
+            continue
+
+        # Fallback for raw ISCP lines without the 16-byte eISCP header
+        idx = buf.find(b"!1", pos)
         if idx == -1:
-            break
-        end_r = raw.find(b"\r", idx + 2)
-        end_sub = raw.find(b"\x1a", idx + 2)
+            return frames, b""
+        end_r = buf.find(b"\r", idx + 2)
+        end_sub = buf.find(b"\x1a", idx + 2)
         ends = [e for e in (end_r, end_sub) if e != -1]
-        end = min(ends) if ends else len(raw)
-        payload = raw[idx + 2 : end].decode("utf-8", errors="ignore").strip()
+        if not ends:
+            return frames, buf[idx:]
+        end = min(ends)
+        payload = buf[idx + 2 : end].decode("utf-8", errors="ignore").strip()
         if payload:
             frames.append(payload)
         pos = end + 1
-    return frames
+    return frames, b""
+
+
+def parse_eiscp_frames(raw: bytes) -> list[str]:
+    """Extract all ISCP payloads (without '!1' prefix and terminators) from a raw TCP buffer."""
+    frames, _rem = extract_eiscp_frames(raw)
+    if frames:
+        return frames
+    # Preserve fallback for single unterminated test frames without ISCP header
+    idx = raw.find(b"!1")
+    if idx != -1 and b"ISCP" not in raw:
+        payload = raw[idx + 2 :].rstrip(b"\r\n\x1a\x00").decode("utf-8", errors="ignore").strip()
+        return [payload] if payload else []
+    return []
 
 
 def parse_eiscp_response(raw: bytes) -> str | None:
@@ -167,13 +229,17 @@ def parse_eiscp_response(raw: bytes) -> str | None:
 
 
 def parse_onkyo_nri_xml(xml_text: str) -> dict[str, Any]:
-    """Parse Onkyo !1NRI XML profile (model, volmax per zone, active selectors, controls)."""
+    """Parse Onkyo !1NRI XML profile (model, volmax per zone, active selectors, controls).
+
+    Uses a conservative default ``main_volmax=80`` (standard Onkyo AVR scale)
+    so a missing/unreadable NRI response can never over-scale volume to 200.
+    """
     profile: dict[str, Any] = {
         "model": "Onkyo / Pioneer AVR (eISCP)",
         "friendly_name": "",
-        "main_volmax": 200,
+        "main_volmax": 80,
         "zone2_enabled": True,
-        "zone2_volmax": 200,
+        "zone2_volmax": 80,
         "zone3_enabled": False,
         "selectors": dict(_EISCP_SOURCES),
         "has_tone": True,
@@ -206,7 +272,7 @@ def parse_onkyo_nri_xml(xml_text: str) -> dict[str, Any]:
         zid = z.attrib.get("id")
         val = z.attrib.get("value", "0")
         vmax_raw = z.attrib.get("volmax", "0")
-        vmax = int(vmax_raw) if vmax_raw.isdigit() and int(vmax_raw) > 0 else 200
+        vmax = max(35, min(200, int(vmax_raw))) if vmax_raw.isdigit() and int(vmax_raw) > 0 else 80
         if zid == "1":
             profile["main_volmax"] = vmax
         elif zid == "2":
@@ -292,15 +358,12 @@ class OnkyoAdapter(BaseApplianceAdapter):
                     if not chunk:
                         break
                     buf += chunk
-                    for frame in parse_eiscp_frames(buf):
+                    frames, buf = extract_eiscp_frames(buf)
+                    for frame in frames:
                         prefix = frame[:3].upper()
                         if prefix in wanted:
                             results[prefix] = frame
                             wanted.discard(prefix)
-                    # Keep only trailing incomplete fragment
-                    last_cr = max(buf.rfind(b"\r"), buf.rfind(b"\x1a"))
-                    if last_cr != -1:
-                        buf = buf[last_cr + 1 :]
                 return results
             except (OSError, TimeoutError) as err:
                 raise AdapterConnectionError(
@@ -373,11 +436,14 @@ class OnkyoAdapter(BaseApplianceAdapter):
         is_on = pwr.endswith("01")
         self._last_power_on = is_on
 
-        main_volmax = max(1, int(profile.get("main_volmax", 200)))
+        main_volmax = max(1, int(profile.get("main_volmax", 80)))
         mvl = res.get("MVL", "MVL00")
         mvl_hex = mvl[3:5].upper() if len(mvl) >= 5 else "00"
         try:
             raw_vol = int(mvl_hex, 16) if mvl_hex != "N/" else 0
+            if raw_vol > main_volmax:
+                main_volmax = min(200, raw_vol)
+                profile["main_volmax"] = main_volmax
             vol_pct = max(0, min(100, int(round((raw_vol / main_volmax) * 100))))
         except ValueError:
             vol_pct = 0
@@ -510,7 +576,7 @@ class OnkyoAdapter(BaseApplianceAdapter):
     ) -> None:
         params = params or {}
         profile = self._nri_profile or parse_onkyo_nri_xml("")
-        main_volmax = max(1, int(profile.get("main_volmax", 200)))
+        main_volmax = max(1, int(profile.get("main_volmax", 80)))
         selectors: dict[str, str] = profile.get("selectors") or _EISCP_SOURCES
         rev_selectors = {v.upper(): k for k, v in selectors.items()}
         rev_selectors.update(_EISCP_SOURCE_CODES)
@@ -539,6 +605,10 @@ class OnkyoAdapter(BaseApplianceAdapter):
             pct = _vol_pct(params)
             raw = max(0, min(main_volmax, int(round((pct / 100.0) * main_volmax))))
             await self._eiscp_command(f"MVL{raw:02X}", expect_reply=False)
+        elif command == CMD_VOLUME_UP:
+            await self._eiscp_command("MVLUP", expect_reply=False)
+        elif command == CMD_VOLUME_DOWN:
+            await self._eiscp_command("MVLDOWN", expect_reply=False)
         elif command == CMD_SET_MUTE:
             await self._eiscp_command(
                 "AMT01" if _bool_opt(params.get("muted", True)) else "AMT00",
@@ -672,6 +742,7 @@ class DenonAdapter(BaseApplianceAdapter):
         super().__init__(session, config, entry_id)
         self._host = _clean_host(config)
         self._port = int(config.get(CONF_PORT) or 80)
+        self._use_appcommand = self._port == 8080
 
     def _url(self, path: str, port: int | None = None) -> str:
         return f"http://{self._host}:{port or self._port}{path}"
@@ -700,28 +771,64 @@ class DenonAdapter(BaseApplianceAdapter):
             raise AdapterAuthError("Adresse IP locale requise pour Denon / Marantz")
         try:
             await self._get_text("/goform/formMainZone_MainZoneXmlStatusLite.xml")
+            self._use_appcommand = False
         except AdapterConnectionError:
-            # Fallback to modern Denon/Marantz AppCommand.xml (post-2020 AVR)
+            # Fallback to modern Denon/Marantz AppCommand.xml (post-2020 AVR, port 8080)
             body = '<?xml version="1.0" encoding="utf-8"?><tx><cmd id="1">GetAllZonePowerStatus</cmd></tx>'
             async with self.session.post(self._url("/goform/AppCommand.xml", 8080), data=body) as resp:
                 if resp.status >= 400:
                     raise AdapterConnectionError(f"Denon AppCommand HTTP error {resp.status}")
+            self._port = 8080
+            self._use_appcommand = True
         return None
 
+    async def _fetch_appcommand_xml(self) -> str:
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?><tx>'
+            '<cmd id="1">GetAllZonePowerStatus</cmd>'
+            '<cmd id="2">GetAllZoneSource</cmd>'
+            '<cmd id="3">GetAllZoneVolume</cmd>'
+            '<cmd id="4">GetAllZoneMuteStatus</cmd>'
+            '<cmd id="5">GetSurroundModeStatus</cmd>'
+            "</tx>"
+        )
+        try:
+            async with self.session.post(self._url("/goform/AppCommand.xml", self._port), data=body) as resp:
+                if resp.status >= 400:
+                    raise AdapterConnectionError(f"Denon AppCommand HTTP error {resp.status}")
+                return await resp.text()
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+            raise AdapterConnectionError(f"Denon AppCommand error: {err}") from err
+
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
-        xml = await self._get_text("/goform/formMainZone_MainZoneXmlStatusLite.xml")
-        pwr = self._xml_val(xml, "Power", "STANDBY").upper()
-        is_on = pwr == "ON"
-        source = self._xml_val(xml, "InputFuncSelect", "CBL/SAT")
-        mute = self._xml_val(xml, "Mute", "off").lower() == "on"
-        vol_raw = self._xml_val(xml, "MasterVolume", "-40.0")
+        if self._use_appcommand:
+            xml = await self._fetch_appcommand_xml()
+            pwr = (self._xml_val(xml, "zone1", "STANDBY") or "STANDBY").upper()
+            is_on = pwr == "ON"
+            source = self._xml_val(xml, "source", "CBL/SAT")
+            mute = self._xml_val(xml, "mute", "off").lower() == "on"
+            vol_raw = self._xml_val(xml, "dispvalue", self._xml_val(xml, "MasterVolume", "-40.0"))
+            sound_mode = self._xml_val(xml, "surround", "AUTO")
+            friendly = f"Denon / Marantz ({self._host})"
+        else:
+            try:
+                xml = await self._get_text("/goform/formMainZone_MainZoneXmlStatusLite.xml")
+            except AdapterConnectionError:
+                self._port = 8080
+                self._use_appcommand = True
+                return await self.async_fetch_appliances()
+            pwr = self._xml_val(xml, "Power", "STANDBY").upper()
+            is_on = pwr == "ON"
+            source = self._xml_val(xml, "InputFuncSelect", "CBL/SAT")
+            mute = self._xml_val(xml, "Mute", "off").lower() == "on"
+            vol_raw = self._xml_val(xml, "MasterVolume", "-40.0")
+            friendly = self._xml_val(xml, "FriendlyName") or f"Denon / Marantz ({self._host})"
+            sound_mode = self._xml_val(xml, "selectSurround", "AUTO")
         try:
             vol_db = float(vol_raw)
             vol_pct = max(0, min(100, int(round(vol_db + 80.0))))
         except ValueError:
             vol_pct = 0
-        friendly = self._xml_val(xml, "FriendlyName") or f"Denon / Marantz ({self._host})"
-        sound_mode = self._xml_val(xml, "selectSurround", "AUTO")
 
         return [
             ApplianceDevice(
@@ -797,6 +904,10 @@ class DenonAdapter(BaseApplianceAdapter):
         elif command == CMD_SET_VOLUME:
             pct = max(0, min(98, _vol_pct(params, 40)))
             await self._get_text(f"/goform/formiPhoneAppDirect.xml?MV{pct:02d}")
+        elif command == CMD_VOLUME_UP:
+            await self._get_text("/goform/formiPhoneAppDirect.xml?MVUP")
+        elif command == CMD_VOLUME_DOWN:
+            await self._get_text("/goform/formiPhoneAppDirect.xml?MVDOWN")
         elif command == CMD_SET_MUTE:
             await self._get_text(
                 f"/goform/formiPhoneAppDirect.xml?MU{'ON' if _bool_opt(params.get('muted', True)) else 'OFF'}"
@@ -1119,6 +1230,7 @@ class DevialetAdapter(BaseApplianceAdapter):
         super().__init__(session, config, entry_id)
         self._host = _clean_host(config)
         self._port = int(config.get(CONF_PORT) or 80)
+        self._use_appcommand = self._port == 8080
         self._source_ids: dict[str, str] = {}
 
     def _url(self, path: str) -> str:
@@ -1295,6 +1407,7 @@ class YamahaAdapter(BaseApplianceAdapter):
         super().__init__(session, config, entry_id)
         self._host = _clean_host(config)
         self._port = int(config.get(CONF_PORT) or 80)
+        self._use_appcommand = self._port == 8080
         self._max_vol = 161
 
     def _url(self, path: str) -> str:
@@ -1404,6 +1517,10 @@ class YamahaAdapter(BaseApplianceAdapter):
         elif command == CMD_SET_VOLUME:
             raw = max(0, min(self._max_vol, int(round((_vol_pct(params) / 100.0) * self._max_vol))))
             await self._get(f"/main/setVolume?volume={raw}")
+        elif command == CMD_VOLUME_UP:
+            await self._get("/main/setVolume?volume=up")
+        elif command == CMD_VOLUME_DOWN:
+            await self._get("/main/setVolume?volume=down")
         elif command == CMD_SET_MUTE:
             await self._get(f"/main/setMute?enable={'true' if _bool_opt(params.get('muted', True)) else 'false'}")
         elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
@@ -1711,6 +1828,10 @@ class LgWebOsAdapter(BaseApplianceAdapter):
             await self._ssap_request("ssap://system/turnOff")
         elif command == CMD_SET_VOLUME:
             await self._ssap_request("ssap://audio/setVolume", {"volume": _vol_pct(params, 25)})
+        elif command == CMD_VOLUME_UP:
+            await self._ssap_request("ssap://audio/volumeUp")
+        elif command == CMD_VOLUME_DOWN:
+            await self._ssap_request("ssap://audio/volumeDown")
         elif command == CMD_SET_MUTE:
             await self._ssap_request("ssap://audio/setMute", {"mute": _bool_opt(params.get("muted", True))})
         elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
@@ -1874,6 +1995,10 @@ class SonyBraviaAdapter(BaseApplianceAdapter):
             await self._rpc("system", "setPowerStatus", [{"status": False}])
         elif command == CMD_SET_VOLUME:
             await self._rpc("audio", "setAudioVolume", [{"target": "speaker", "volume": str(_vol_pct(params, 25))}])
+        elif command == CMD_VOLUME_UP:
+            await self._rpc("audio", "setAudioVolume", [{"target": "speaker", "volume": "+1"}])
+        elif command == CMD_VOLUME_DOWN:
+            await self._rpc("audio", "setAudioVolume", [{"target": "speaker", "volume": "-1"}])
         elif command == CMD_SET_MUTE:
             await self._rpc("audio", "setAudioMute", [{"status": _bool_opt(params.get("muted", True))}])
         elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
