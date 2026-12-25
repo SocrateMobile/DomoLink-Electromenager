@@ -86,3 +86,12 @@ Accédez à l'onglet **Électroménager** dans la barre latérale de Home Assist
 - Basculez à tout moment entre **Par Pièce**, **Par Catégorie** et **Par Marque** (le choix est mémorisé localement).
 - Utilisez les pilules **Tous / En cours / Alertes** et la barre de recherche pour filtrer instantanément.
 - Cliquez sur une carte pour ouvrir la fenêtre détaillée et piloter l'appareil, consulter la télémétrie avancée, gérer les consommables ou suivre l'énergie.
+
+---
+
+## 🙏 Remerciements & Contributeurs
+
+Merci à la communauté pour ses retours, tests terrain et propositions d'amélioration :
+- **Patrick GERARD** — contributions et propositions d'amélioration sur le flux de configuration (`_clean_user_input`, gestion `use_local`/OAuth2 Home Connect, ré-authentification) et diagnostic ConnectLife.
+- **[@xez7082](https://github.com/xez7082)** — retours détaillés, captures d'écran et tests sur Dreame, ConnectLife, Home Connect et SmartThings.
+
