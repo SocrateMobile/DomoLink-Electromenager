@@ -200,12 +200,16 @@ async def ws_scan_network(
     from .discovery import async_discover_local_appliances  # noqa: PLC0415
 
     configured_hosts: set[tuple[str, str]] = set()
+    configured_cloud_brands: set[str] = set()
     try:
         for entry in hass.config_entries.async_entries(DOMAIN):
-            b = str((entry.data or {}).get("brand", ""))
-            h = str((entry.data or {}).get("host", "")).strip().lower()
+            data = entry.data or {}
+            b = str(data.get("brand", ""))
+            h = str(data.get("host", "")).strip().lower()
             if b and h:
                 configured_hosts.add((b, h))
+            elif b and not data.get("use_local"):
+                configured_cloud_brands.add(b)
     except Exception:  # pragma: no cover - defensive for minimal mocks
         pass
 
@@ -218,7 +222,10 @@ async def ws_scan_network(
             "port": dev.port,
             "name": dev.name,
             "service_type": dev.service_type,
-            "already_configured": (dev.brand, dev.host.lower()) in configured_hosts,
+            "already_configured": (
+                (dev.brand, dev.host.lower()) in configured_hosts
+                or dev.brand in configured_cloud_brands
+            ),
         }
         for dev in discovered
     ]

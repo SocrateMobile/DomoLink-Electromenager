@@ -5,6 +5,7 @@ import asyncio
 from dataclasses import dataclass
 import json
 import logging
+import re
 import socket
 from typing import Any
 
@@ -19,7 +20,6 @@ MDNS_SERVICE_BRAND_MAP: dict[str, tuple[str, int, str]] = {
     "_dyson_mqtt._tcp.local.": ("dyson", 1883, "Dyson (MQTT local)"),
     "_liebherr._tcp.local.": ("liebherr", 8080, "Liebherr SmartDevice HomeAPI"),
     "_fb._tcp.local.": ("electrolux", 80, "Electrolux / AEG"),
-    "_matter._tcp.local.": ("homewhiz", 5540, "Appareil Matter (HomeWhiz / SmartThings)"),
     # Multimedia mDNS services (verified from official APKs)
     "_sonos._tcp.local.": ("sonos", 1400, "Sonos (UPnP local)"),
     "_devialet-http._tcp.local.": ("devialet", 80, "Devialet (IP Control)"),
@@ -156,6 +156,53 @@ async def _probe_irobot_udp(timeout: float = 1.2) -> list[DiscoveredAppliance]:
     return found
 
 
+def _decode_txt_properties(props: dict[Any, Any] | None) -> dict[str, str]:
+    """Decode bytes/str mDNS TXT properties into a lowercase-keyed dict."""
+    if not isinstance(props, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in props.items():
+        key = k.decode("utf-8", errors="ignore") if isinstance(k, (bytes, bytearray)) else str(k)
+        if v is None:
+            continue
+        val = v.decode("utf-8", errors="ignore") if isinstance(v, (bytes, bytearray)) else str(v)
+        val = val.strip()
+        if val:
+            out[key.lower()] = val
+    return out
+
+
+def _clean_discovered_name(raw_name: str, props: dict[Any, Any] | None = None, brand_label: str = "") -> str:
+    """Return a clean human-readable device name from mDNS TXT records or service name."""
+    txt = _decode_txt_properties(props)
+    fn = txt.get("fn") or txt.get("friendlyname") or txt.get("dn") or txt.get("name")
+    md = txt.get("md") or txt.get("model") or txt.get("ty")
+    if fn and md and md.lower() not in fn.lower():
+        return f"{fn} ({md})"
+    if fn:
+        return fn
+    if md:
+        return md
+
+    base = raw_name.split(".")[0].strip()
+    # Strip trailing hex UUID / MAC / Matter Fabric-Node IDs
+    base = re.sub(r"[-_][0-9a-fA-F]{12,}$", "", base).strip()
+    # If what remains is still a pure hex / fabric-node identifier, fall back to brand label
+    if not base or re.fullmatch(r"[0-9a-fA-F:-]{8,}", base):
+        return brand_label or "Appareil détecté"
+    return re.sub(r"[-_]+", " ", base).strip()
+
+
+def _pick_preferred_address(addrs: list[str]) -> str | None:
+    """Prefer IPv4 addresses over IPv6 link-local/ULA addresses."""
+    if not addrs:
+        return None
+    for addr in addrs:
+        if ":" not in addr:
+            return addr
+    return addrs[0]
+
+
 async def _browse_mdns(hass: HomeAssistant, timeout: float = 2.0) -> list[DiscoveredAppliance]:
     """Browse mDNS services via Home Assistant Zeroconf if available."""
     found: list[DiscoveredAppliance] = []
@@ -176,22 +223,25 @@ async def _browse_mdns(hass: HomeAssistant, timeout: float = 2.0) -> list[Discov
             if not info:
                 return
             addrs = info.parsed_addresses() if hasattr(info, "parsed_addresses") else []
-            if not addrs:
+            host = _pick_preferred_address(addrs)
+            if not host:
                 return
-            host = addrs[0]
-            brand = infer_brand_from_zeroconf(type_, name, getattr(info, "properties", None))
+            props = getattr(info, "properties", None)
+            brand = infer_brand_from_zeroconf(type_, name, props)
             if not brand:
                 return
             key = (brand, host)
             if key in seen:
                 return
             seen.add(key)
+            brand_label = MDNS_SERVICE_BRAND_MAP.get(type_, ("", 80, brand))[2]
+            friendly_name = _clean_discovered_name(name, props, brand_label)
             found.append(
                 DiscoveredAppliance(
                     brand=brand,
                     host=host,
                     port=info.port or MDNS_SERVICE_BRAND_MAP.get(type_, ("", 80, ""))[1],
-                    name=name.split(".")[0],
+                    name=friendly_name,
                     service_type=type_,
                 )
             )
@@ -267,13 +317,19 @@ async def async_discover_local_appliances(
         return_exceptions=True,
     )
     combined: list[DiscoveredAppliance] = []
-    seen: set[tuple[str, str]] = set()
-    for batch in (mdns_res, udp_res, onkyo_res):
+    by_host: dict[str, DiscoveredAppliance] = {}
+    # Process native protocol probes first so e.g. Onkyo eISCP wins over generic Google Cast on same IP
+    for batch in (onkyo_res, udp_res, mdns_res):
         if not isinstance(batch, list):
             continue
         for item in batch:
-            key = (item.brand, item.host)
-            if key not in seen:
-                seen.add(key)
-                combined.append(item)
+            existing = by_host.get(item.host)
+            if existing is not None:
+                # Keep native brand protocol over generic google_cast on the same IP
+                if existing.brand != "google_cast" and item.brand == "google_cast":
+                    continue
+                if existing.brand == item.brand:
+                    continue
+            by_host[item.host] = item
+            combined.append(item)
     return combined
