@@ -99,6 +99,8 @@ def _build_auth_schema(brand: str, defaults: dict[str, Any] | None = None) -> vo
         if supports_local:
             fields[vol.Optional(CONF_USE_LOCAL, default=d.get(CONF_USE_LOCAL, False))] = bool
             fields[vol.Optional(CONF_HOST, default=d.get(CONF_HOST, ""))] = str
+    elif auth_type == "local_only":
+        fields[vol.Required(CONF_HOST, default=d.get(CONF_HOST, ""))] = str
     elif auth_type == "local_or_token":
         fields[vol.Optional(CONF_HOST, default=d.get(CONF_HOST, ""))] = str
         fields[vol.Optional(CONF_API_KEY, default=d.get(CONF_API_KEY, ""))] = str
