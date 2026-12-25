@@ -272,8 +272,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         try:
             dev_reg = dr.async_get(hass)
             if dev_reg is not None and hasattr(dev_reg, "async_get_or_create"):
+                hub_info = build_hub_device_info(coordinator)
+                hub_kwargs = hub_info.as_dict() if hasattr(hub_info, "as_dict") else dict(hub_info)
                 hub = dev_reg.async_get_or_create(
-                    config_entry_id=entry.entry_id, **build_hub_device_info(coordinator)
+                    config_entry_id=entry.entry_id, **hub_kwargs
                 )
                 if getattr(hub, "id", None):
                     coordinator.hub_device_id = hub.id
