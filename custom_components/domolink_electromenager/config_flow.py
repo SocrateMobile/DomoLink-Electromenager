@@ -65,11 +65,8 @@ def _clean_user_input(user_input: dict[str, Any]) -> dict[str, Any]:
             if key == CONF_REGION:
                 val = val.lower() or DEFAULT_REGION
         cleaned[key] = val
-
-    # Prevent local TLS connection attempts when local mode is explicitly disabled
     if cleaned.get(CONF_USE_LOCAL) is False:
         cleaned[CONF_HOST] = ""
-
     return cleaned
 
 
@@ -162,8 +159,7 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
         self._prefill: dict[str, Any] = {}
         self._discovered: list[Any] = []
         self._reauth_entry: ConfigEntry | None = None
-        self._pending_config: dict[str, Any] = {}
-        self._device_flow: dict[str, Any] = {}
+        self._device_flow_draft: dict[str, Any] = {}
 
     def _is_brand_or_host_configured(self, brand: str, host: str) -> bool:
         """Return True if this host or a cloud account for this brand is already configured."""
@@ -310,32 +306,37 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
             session = async_get_clientsession(self.hass)
             adapter = create_adapter(self._brand, session, config, "config_flow")
 
-            # Simplified OAuth2 Device Flow for Home Connect when NO OAuth2 token is provided
+            # Home Connect OAuth2 Device Flow when client_id is provided without token/refresh_token
             if (
                 self._brand == "home_connect"
                 and config.get(CONF_CLIENT_ID)
                 and not config.get(CONF_TOKEN)
                 and not config.get(CONF_REFRESH_TOKEN)
-                and not config.get(CONF_USE_LOCAL)
                 and hasattr(adapter, "async_start_device_flow")
             ):
                 try:
-                    self._device_flow = await adapter.async_start_device_flow()
-                    self._pending_config = config
+                    df = await adapter.async_start_device_flow(str(config[CONF_CLIENT_ID]))
+                    self._device_flow_draft = {
+                        "config": config,
+                        "device_code": str(df.get("device_code") or ""),
+                        "user_code": str(df.get("user_code") or ""),
+                        "verification_uri": str(
+                            df.get("verification_uri_complete")
+                            or df.get("verification_uri")
+                            or "https://api.home-connect.com/security/oauth/device_verification"
+                        ),
+                    }
                     return await self.async_step_device_auth()
                 except AdapterAuthError as err:
-                    _LOGGER.warning("Device flow init failed for %s: %s", self._brand, err)
+                    _LOGGER.warning("Home Connect device flow start failed: %s", err)
                     errors["base"] = "invalid_auth"
                 except AdapterConnectionError as err:
-                    _LOGGER.warning("Device flow connection error for %s: %s", self._brand, err)
+                    _LOGGER.warning("Home Connect device flow connection error: %s", err)
                     errors["base"] = "cannot_connect"
-                except Exception:  # pragma: no cover - defensive
-                    _LOGGER.exception("Unexpected error starting device flow for %s", self._brand)
-                    errors["base"] = "unknown"
                 finally:
                     try:
                         await adapter.async_close()
-                    except Exception:  # pragma: no cover - defensive
+                    except Exception:
                         pass
             else:
                 try:
@@ -358,9 +359,9 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
                 if not errors:
                     if updated_fields:
                         config.update(updated_fields)
-                    return await self._async_finish_entry(config)
+                    return await self._finalize_auth_entry(config)
 
-        defaults = {**self._prefill, **(cleaned_input or {})}
+        defaults = {**self._prefill, **(user_input or {})}
         return self.async_show_form(
             step_id="auth",
             data_schema=_build_auth_schema(self._brand, defaults),
@@ -372,7 +373,7 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
             },
         )
 
-    async def _async_finish_entry(self, config: dict[str, Any]) -> FlowResult:
+    async def _finalize_auth_entry(self, config: dict[str, Any]) -> FlowResult:
         """Create a new entry or update+reload an existing entry during reauth."""
         assert self._brand is not None
         brand_meta = BRANDS[self._brand]
@@ -392,58 +393,45 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_device_auth(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Step 2b: OAuth2 Device Flow confirmation (e.g. Home Connect without script)."""
-        if self._brand is None or not self._device_flow:
-            return await self.async_step_user()
-
+        """Step 2b: complete Home Connect OAuth2 Device Flow after browser confirmation."""
         errors: dict[str, str] = {}
-        brand_meta = BRANDS[self._brand]
+        draft = self._device_flow_draft
+        if not draft or not self._brand:
+            return await self.async_step_auth()
 
         if user_input is not None:
             from .adapters import create_adapter  # noqa: PLC0415
 
+            config = dict(draft["config"])
             session = async_get_clientsession(self.hass)
-            config = dict(self._pending_config)
             adapter = create_adapter(self._brand, session, config, "config_flow")
             try:
-                tokens = await adapter.async_poll_device_flow(
-                    str(self._device_flow["device_code"])
+                updated = await adapter.async_complete_device_flow(
+                    str(config.get(CONF_CLIENT_ID) or ""),
+                    str(draft.get("device_code") or ""),
+                    str(config.get(CONF_CLIENT_SECRET) or ""),
                 )
+                config.update(updated)
+                return await self._finalize_auth_entry(config)
             except AdapterAuthError as err:
-                _LOGGER.warning("Device flow auth failed for %s: %s", self._brand, err)
+                _LOGGER.warning("Home Connect device flow completion failed: %s", err)
                 errors["base"] = "invalid_auth"
-                tokens = None
             except AdapterConnectionError as err:
-                _LOGGER.warning("Device flow connection error for %s: %s", self._brand, err)
+                _LOGGER.warning("Home Connect device flow pending/error: %s", err)
                 errors["base"] = "cannot_connect"
-                tokens = None
-            except Exception:  # pragma: no cover - defensive
-                _LOGGER.exception("Unexpected error polling device flow for %s", self._brand)
-                errors["base"] = "unknown"
-                tokens = None
             finally:
                 try:
                     await adapter.async_close()
-                except Exception:  # pragma: no cover - defensive
+                except Exception:
                     pass
-
-            if not errors:
-                if tokens:
-                    config.update(tokens)
-                    return await self._async_finish_entry(config)
-                errors["base"] = "authorization_pending"
 
         return self.async_show_form(
             step_id="device_auth",
             data_schema=vol.Schema({}),
             errors=errors,
             description_placeholders={
-                "brand": str(brand_meta["name"]),
-                "verification_uri": str(
-                    self._device_flow.get("verification_uri_complete")
-                    or self._device_flow.get("verification_uri", "")
-                ),
-                "user_code": str(self._device_flow.get("user_code", "")),
+                "verification_uri": str(draft.get("verification_uri") or ""),
+                "user_code": str(draft.get("user_code") or ""),
             },
         )
 

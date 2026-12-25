@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import re
 import secrets
+import time
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -99,6 +101,7 @@ class MieleAdapter(BaseApplianceAdapter):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._program_maps: dict[str, dict[str, int | str]] = {}
+        self._programs_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
     def _base_url(self) -> str:
         if self.config.get(CONF_USE_LOCAL) and self.config.get(CONF_HOST):
@@ -145,7 +148,10 @@ class MieleAdapter(BaseApplianceAdapter):
                 headers=req_headers,
             ) as resp:
                 if resp.status in (401, 403):
-                    raise AdapterAuthError(f"Miele authentication failed (HTTP {resp.status})")
+                    err_txt = (await resp.text())[:200]
+                    raise AdapterAuthError(
+                        f"Miele authentication failed (HTTP {resp.status}){f': {err_txt}' if err_txt else ''}"
+                    )
                 if resp.status >= 400:
                     text = await resp.text()
                     if resp.status == 400 and (
@@ -165,44 +171,71 @@ class MieleAdapter(BaseApplianceAdapter):
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
             raise AdapterConnectionError(f"Miele connection error: {err}") from err
 
+    @staticmethod
+    def _basic_auth_header(client_id: str, client_secret: str) -> str:
+        raw = f"{client_id}:{client_secret}".encode("utf-8")
+        return f"Basic {base64.b64encode(raw).decode('ascii')}"
+
     async def async_authenticate(self) -> dict[str, Any] | None:
         refresh_token = self.config.get(CONF_REFRESH_TOKEN)
+        client_id = self.config.get(CONF_CLIENT_ID)
+        client_secret = self.config.get(CONF_CLIENT_SECRET)
+        username = self.config.get(CONF_USERNAME)
+        password = self.config.get(CONF_PASSWORD)
+
         if refresh_token:
             form: dict[str, Any] = {
                 "grant_type": "refresh_token",
                 "refresh_token": refresh_token,
             }
-            if self.config.get(CONF_CLIENT_ID):
-                form["client_id"] = self.config[CONF_CLIENT_ID]
-            if self.config.get(CONF_CLIENT_SECRET):
-                form["client_secret"] = self.config[CONF_CLIENT_SECRET]
+            req_headers: dict[str, str] = {
+                "Content-Type": "application/x-www-form-urlencoded"
+            }
+            if client_id:
+                form["client_id"] = client_id
+            if client_secret:
+                form["client_secret"] = client_secret
+            if client_id and client_secret:
+                req_headers["Authorization"] = self._basic_auth_header(
+                    str(client_id), str(client_secret)
+                )
+            region_r = str(self.config.get(CONF_REGION) or "fr-FR")
+            vg_r = "fr-FR" if region_r.lower() == "eu" else region_r
             token_url = (
-                MIELE_THIRD_PARTY_TOKEN_URL
-                if (self.config.get(CONF_CLIENT_ID) and self.config.get(CONF_CLIENT_SECRET))
+                f"{MIELE_THIRD_PARTY_TOKEN_URL}?vg={vg_r}"
+                if (client_id and client_secret)
                 else MIELE_OAUTH_URL
             )
-            payload = await self._request(
-                "POST",
-                token_url,
-                data=form,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
-            access_token = payload.get("access_token")
-            if not access_token:
-                raise AdapterAuthError("Miele OAuth2 refresh returned no access_token")
-            self.config[CONF_TOKEN] = access_token
-            if payload.get("refresh_token"):
-                self.config[CONF_REFRESH_TOKEN] = payload["refresh_token"]
-            return {
-                CONF_TOKEN: self.config[CONF_TOKEN],
-                CONF_REFRESH_TOKEN: self.config.get(CONF_REFRESH_TOKEN),
-            }
+            try:
+                payload = await self._request(
+                    "POST",
+                    token_url,
+                    data=form,
+                    headers=req_headers,
+                )
+                access_token = payload.get("access_token")
+                if not access_token:
+                    raise AdapterAuthError("Miele OAuth2 refresh returned no access_token")
+                self.config[CONF_TOKEN] = access_token
+                if payload.get("refresh_token"):
+                    self.config[CONF_REFRESH_TOKEN] = payload["refresh_token"]
+                return {
+                    CONF_TOKEN: self.config[CONF_TOKEN],
+                    CONF_REFRESH_TOKEN: self.config.get(CONF_REFRESH_TOKEN),
+                }
+            except AdapterAuthError as refresh_err:
+                # If refresh_token expired or was rejected, fall back to full OAuth2 re-login
+                # when credentials are available instead of failing permanently.
+                if not (username and password):
+                    raise
+                _LOGGER.info(
+                    "Miele refresh_token rejected (%s), falling back to full OAuth2 login",
+                    refresh_err,
+                )
+                self.config[CONF_TOKEN] = ""
+                self.config[CONF_REFRESH_TOKEN] = ""
 
-        username = self.config.get(CONF_USERNAME)
-        password = self.config.get(CONF_PASSWORD)
-        client_id = self.config.get(CONF_CLIENT_ID)
-        client_secret = self.config.get(CONF_CLIENT_SECRET)
-        if client_id and client_secret and username and password and not self.config.get(CONF_TOKEN):
+        if client_id and client_secret and username and password:
             region = str(self.config.get(CONF_REGION) or "fr-FR")
             vg = "fr-FR" if region.lower() == "eu" else region
             oauth_state = secrets.token_hex(8)
@@ -236,27 +269,30 @@ class MieleAdapter(BaseApplianceAdapter):
                     code = parse_qs(urlparse(location).query).get("code", [None])[0]
                     if not code and auth_resp.status == 200:
                         body = await auth_resp.text()
-                        # Check for authorization code embedded in JS redirect or meta refresh
+                        # Check for authorization code embedded in JS redirect, meta refresh, or hidden <form method="get">
                         m_code = re.search(r"[?&]code=([A-Za-z0-9._~-]+)", body)
                         if m_code:
                             code = m_code.group(1)
-                        elif "<form" in body.lower():
-                            # Submit OAuth2 consent/grant form if Miele returned a confirmation step
-                            action_m = re.search(r'<form[^>]*action=["\']([^"\']+)["\']', body, re.IGNORECASE)
-                            action_path = action_m.group(1) if action_m else "/oauth/auth"
-                            action_url = (
-                                action_path
-                                if action_path.startswith("http")
-                                else f"https://api.mcs3.miele.com{action_path}"
-                            )
+                        if not code and "<form" in body.lower():
+                            # Extract all <input> name/value pairs regardless of attribute order
                             consent_data: dict[str, str] = {}
-                            for inp_m in re.finditer(
-                                r'<input[^>]*name=["\']([^"\']+)["\'][^>]*value=["\']([^"\']*)["\']',
-                                body,
-                                re.IGNORECASE,
-                            ):
-                                consent_data[inp_m.group(1)] = inp_m.group(2)
-                            if consent_data:
+                            for tag_m in re.finditer(r"<input\b[^>]*>", body, re.IGNORECASE):
+                                tag = tag_m.group(0)
+                                nm = re.search(r'\bname=["\']([^"\']+)["\']', tag, re.IGNORECASE)
+                                vm = re.search(r'\bvalue=["\']([^"\']*)["\']', tag, re.IGNORECASE)
+                                if nm and vm:
+                                    consent_data[nm.group(1)] = vm.group(1)
+                            if consent_data.get("code"):
+                                code = consent_data["code"]
+                            elif consent_data:
+                                # Submit OAuth2 consent/grant form if Miele returned a confirmation step
+                                action_m = re.search(r'<form[^>]*action=["\']([^"\']+)["\']', body, re.IGNORECASE)
+                                action_path = action_m.group(1) if action_m else "/oauth/auth"
+                                action_url = (
+                                    action_path
+                                    if action_path.startswith("http")
+                                    else f"https://api.mcs3.miele.com{action_path}"
+                                )
                                 async with self.session.request(
                                     "POST",
                                     action_url,
@@ -282,20 +318,20 @@ class MieleAdapter(BaseApplianceAdapter):
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
                 raise AdapterConnectionError(f"Miele OAuth2 auth error: {err}") from err
 
+            token_form = {
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": MIELE_REDIRECT_URI,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "vg": vg,
+            }
+            token_url_auth = f"{MIELE_THIRD_PARTY_TOKEN_URL}?vg={vg}"
             payload = await self._request(
                 "POST",
-                MIELE_THIRD_PARTY_TOKEN_URL,
-                data={
-                    "grant_type": "authorization_code",
-                    "code": code,
-                    "redirect_uri": MIELE_REDIRECT_URI,
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                },
-                headers={
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "Authorization": aiohttp.BasicAuth(client_id, client_secret).encode(),
-                },
+                token_url_auth,
+                data=token_form,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
             access_token = payload.get("access_token")
             if not access_token:
@@ -336,38 +372,59 @@ class MieleAdapter(BaseApplianceAdapter):
             raise AdapterAuthError("Missing Miele credentials or OAuth token")
         return None
 
-    async def async_fetch_appliances(self) -> list[ApplianceDevice]:
-        payload = await self._request("GET", "/devices?language=fr")
-        devices: list[ApplianceDevice] = []
-        for device_id, raw in payload.items():
-            if not isinstance(raw, dict):
-                continue
-            did = str(device_id)
-            programs_raw: list[dict[str, Any]] = []
-            actions_raw: dict[str, Any] = {}
+    async def _fetch_device_extras(
+        self, did: str
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Fetch /programs (15-min cache) and /actions in parallel for one appliance."""
+        now = time.monotonic()
+        cached_progs = self._programs_cache.get(did)
+
+        async def _get_programs() -> list[dict[str, Any]]:
+            if cached_progs is not None and (now - cached_progs[0]) < 900.0:
+                return cached_progs[1]
             try:
                 progs = await self._request("GET", f"/devices/{did}/programs?language=fr")
+                parsed: list[dict[str, Any]] = []
                 if isinstance(progs, list):
-                    programs_raw = progs
+                    parsed = progs
                 elif isinstance(progs, dict) and isinstance(progs.get("devices"), list):
-                    programs_raw = progs["devices"]
+                    parsed = progs["devices"]
+                self._programs_cache[did] = (now, parsed)
+                return parsed
             except Exception:
-                pass
+                return cached_progs[1] if cached_progs is not None else []
+
+        async def _get_actions() -> dict[str, Any]:
             try:
                 acts = await self._request("GET", f"/devices/{did}/actions")
-                if isinstance(acts, dict):
-                    actions_raw = acts
+                return acts if isinstance(acts, dict) else {}
             except Exception:
-                pass
-            devices.append(
-                self.normalize_appliance(
-                    did,
-                    raw,
-                    programs_raw=programs_raw,
-                    actions_raw=actions_raw,
-                )
+                return {}
+
+        programs_raw, actions_raw = await asyncio.gather(_get_programs(), _get_actions())
+        return programs_raw, actions_raw
+
+    async def async_fetch_appliances(self) -> list[ApplianceDevice]:
+        payload = await self._request("GET", "/devices?language=fr")
+        entries = [
+            (str(device_id), raw)
+            for device_id, raw in payload.items()
+            if isinstance(raw, dict)
+        ]
+        if not entries:
+            return []
+        extras_list = await asyncio.gather(
+            *(self._fetch_device_extras(did) for did, _ in entries)
+        )
+        return [
+            self.normalize_appliance(
+                did,
+                raw,
+                programs_raw=programs_raw,
+                actions_raw=actions_raw,
             )
-        return devices
+            for (did, raw), (programs_raw, actions_raw) in zip(entries, extras_list)
+        ]
 
     def normalize_appliance(
         self,

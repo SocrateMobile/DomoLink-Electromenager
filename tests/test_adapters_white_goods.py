@@ -650,10 +650,9 @@ def test_home_connect_device_flow_and_smartthings_filtering() -> None:
         ]
     )
     hc = HomeConnectAdapter(hc_session, {"client_id": "hc-client-1"}, "e_hc_df")
-    df = asyncio.run(hc.async_start_device_flow())
+    df = asyncio.run(hc.async_start_device_flow("hc-client-1"))
     assert df["device_code"] == "dev-123"
     assert df["user_code"] == "ABCD-EFGH"
-    assert asyncio.run(hc.async_poll_device_flow("dev-123")) is None
 
     hc_ok_session = _MockSession(
         [
@@ -667,7 +666,7 @@ def test_home_connect_device_flow_and_smartthings_filtering() -> None:
         ]
     )
     hc_ok = HomeConnectAdapter(hc_ok_session, {"client_id": "hc-client-1"}, "e_hc_df2")
-    tokens = asyncio.run(hc_ok.async_poll_device_flow("dev-123"))
+    tokens = asyncio.run(hc_ok.async_complete_device_flow("hc-client-1", "dev-123"))
     assert tokens == {"token": "hc-tok-1", "refresh_token": "hc-rt-1"}
 
     # SmartThings: keep appliances AND TV/audio (Multimedia), exclude bulbs & batteries

@@ -35,21 +35,20 @@
         }
       },
       "device_auth": {
-        "title": "Authorize {brand}",
-        "description": "Open the link below in your browser, sign in and grant access:\n\n{verification_uri}\n\nVerification code: **{user_code}**\n\nOnce authorized in your browser, click Submit."
+        "title": "Home Connect Authorization (OAuth2)",
+        "description": "1. Open this link in your browser: {verification_uri}\n2. Enter code: **{user_code}** and sign in to your Home Connect account.\n3. Then click **Submit** below."
       }
     },
     "error": {
       "invalid_auth": "Authentication failed. Please check your credentials or tokens.",
-      "authorization_pending": "Authorization still pending: complete sign-in in your browser using the link above, then click Submit again.",
       "cannot_connect": "Unable to reach the service or appliance.",
       "no_devices_found": "No compatible local appliance detected. Select a brand manually below.",
       "unknown": "Unexpected error while connecting."
     },
     "abort": {
       "already_configured": "This account or appliance is already configured.",
-      "not_supported": "Unsupported device.",
-      "reauth_successful": "Re-authentication successful."
+      "reauth_successful": "Re-authentication successful.",
+      "not_supported": "Unsupported device."
     }
   },
   "options": {

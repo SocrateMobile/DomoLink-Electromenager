@@ -8,7 +8,7 @@ import aiohttp
 from .base import BaseApplianceAdapter
 from .connectlife import ConnectLifeAdapter
 from .cookidoo import CookidooAdapter
-from .dreame import DreameAdapter
+from .dreame import DreameAdapter, MovaAdapter
 from .dyson import DysonAdapter
 from .ecovacs import EcovacsAdapter
 from .electrolux import ElectroluxAdapter
@@ -69,6 +69,7 @@ ADAPTER_REGISTRY: dict[str, type[BaseApplianceAdapter]] = {
     "homeid": HomeIdAdapter,
     "dyson": DysonAdapter,
     "dreame": DreameAdapter,
+    "mova": MovaAdapter,
     "roborock": RoborockAdapter,
     "irobot": IRobotAdapter,
     "ecovacs": EcovacsAdapter,
@@ -125,6 +126,7 @@ __all__ = [
     "DenonAdapter",
     "DevialetAdapter",
     "DreameAdapter",
+    "MovaAdapter",
     "DysonAdapter",
     "EcovacsAdapter",
     "ElectroluxAdapter",

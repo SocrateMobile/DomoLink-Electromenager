@@ -178,6 +178,16 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth_url": "https://www.dreametech.com",
         "auth_hint": "Utilisez vos identifiants de l'application Dreamehome (région eu par défaut).",
     },
+    "mova": {
+        "name": "MOVA Home",
+        "short": "MOVA",
+        "color": "#0ea5e9",
+        "auth": "credentials",
+        "supports_local": True,
+        "group": "robot_vacuum",
+        "auth_url": "https://www.mova-tech.com",
+        "auth_hint": "Utilisez vos identifiants de l'application MOVA Home (région eu par défaut).",
+    },
     "roborock": {
         "name": "Roborock",
         "short": "Roborock",
