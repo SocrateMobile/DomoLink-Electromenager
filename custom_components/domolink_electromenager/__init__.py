@@ -232,6 +232,76 @@ async def ws_scan_network(
     connection.send_result(msg["id"], {"devices": devices})
 
 
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/add_discovered_hub",
+        vol.Required("brand"): str,
+        vol.Required("host"): str,
+        vol.Optional("port"): int,
+        vol.Optional("name"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_add_discovered_hub(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Install a scanned local device in 1 click or pre-open its targeted auth step."""
+    brand = str(msg["brand"]).strip()
+    host = str(msg["host"]).strip()
+    if brand not in BRANDS:
+        connection.send_error(msg["id"], "not_supported", f"Unsupported brand: {brand}")
+        return
+
+    try:
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": "panel_discovery"},
+            data={
+                "brand": brand,
+                "host": host,
+                "port": msg.get("port"),
+                "name": msg.get("name"),
+            },
+        )
+    except Exception as err:
+        _LOGGER.error("1-click hub installation failed for %s (%s): %s", brand, host, err)
+        connection.send_error(msg["id"], "install_failed", str(err))
+        return
+
+    flow_type = result.get("type")
+    if flow_type == "create_entry":
+        entry = result.get("result")
+        connection.send_result(
+            msg["id"],
+            {
+                "status": "created",
+                "title": str(result.get("title") or BRANDS[brand]["short"]),
+                "entry_id": getattr(entry, "entry_id", None),
+            },
+        )
+        return
+    if flow_type == "abort":
+        connection.send_result(
+            msg["id"],
+            {
+                "status": "aborted",
+                "reason": str(result.get("reason") or "already_configured"),
+            },
+        )
+        return
+    connection.send_result(
+        msg["id"],
+        {
+            "status": "requires_auth",
+            "flow_id": result.get("flow_id"),
+            "step_id": result.get("step_id"),
+            "errors": result.get("errors") or {},
+        },
+    )
+
+
 @callback
 def _async_register_ws_commands(hass: HomeAssistant) -> None:
     """Register WebSocket commands once per Home Assistant instance."""
@@ -241,6 +311,7 @@ def _async_register_ws_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_get_dashboard)
     websocket_api.async_register_command(hass, ws_command)
     websocket_api.async_register_command(hass, ws_scan_network)
+    websocket_api.async_register_command(hass, ws_add_discovered_hub)
     domain_data["ws_registered"] = True
 
 

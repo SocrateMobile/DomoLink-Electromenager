@@ -14,11 +14,15 @@ from ..const import (
     CMD_POWER_OFF,
     CMD_POWER_ON,
     CMD_RESET_CONSUMABLE,
+    CMD_SELECT_SOURCE,
+    CMD_SEND_KEY,
     CMD_SET_CHILD_LOCK,
     CMD_SET_DELAY_START,
+    CMD_SET_MUTE,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_SET_TEMPERATURE,
+    CMD_SET_VOLUME,
     CMD_START,
     CMD_STOP,
     CONF_HOST,
@@ -424,6 +428,51 @@ class SmartThingsAdapter(BaseApplianceAdapter):
                 if val is not None:
                     consumables.append(self.build_consumable(c_key, c_label, max(0, 100 - int(val)), resettable=True))
 
+        # Multimedia TV / Soundbar capabilities (Samsung SmartThings)
+        mm_extra: dict[str, Any] = {}
+        is_multimedia = (
+            category in (ApplianceCategory.TV, ApplianceCategory.PROJECTOR, ApplianceCategory.AVR, ApplianceCategory.AUDIO)
+            or "audioVolume" in main
+            or "mediaInputSource" in main
+            or "tvChannel" in main
+        )
+        if is_multimedia:
+            if category == ApplianceCategory.OTHER:
+                category = ApplianceCategory.TV if "tvChannel" in main or "samsungvd.mediaInputSource" in main else ApplianceCategory.AUDIO
+            vol_raw = main.get("audioVolume", {}).get("volume", {}).get("value")
+            if isinstance(vol_raw, (int, float)):
+                vol_pct = max(0, min(100, int(vol_raw)))
+                mm_extra["volume_pct"] = vol_pct
+                mm_extra["volume_level"] = round(vol_pct / 100.0, 2)
+            mute_val = main.get("audioMute", {}).get("mute", {}).get("value")
+            if mute_val is not None:
+                mm_extra["is_volume_muted"] = str(mute_val).lower() == "muted"
+            src_cap = main.get("mediaInputSource") or main.get("samsungvd.mediaInputSource") or {}
+            src_val = src_cap.get("inputSource", {}).get("value")
+            src_list_raw = src_cap.get("supportedInputSources", {}).get("value")
+            if isinstance(src_list_raw, list) and src_list_raw:
+                src_list = [str(s) for s in src_list_raw]
+                mm_extra["source_list"] = src_list
+                if not supported_programs:
+                    supported_programs = src_list
+            if src_val is not None:
+                mm_extra["source"] = str(src_val)
+                if not program_name:
+                    program_name = str(src_val)
+            tv_ch = main.get("tvChannel", {}).get("tvChannelName", {}).get("value") or main.get("tvChannel", {}).get("tvChannel", {}).get("value")
+            if tv_ch:
+                mm_extra["media_title"] = str(tv_ch)
+            pb_status = main.get("mediaPlayback", {}).get("playbackStatus", {}).get("value")
+            if pb_status:
+                mm_extra["playback_status"] = str(pb_status)
+                if str(pb_status).lower() == "playing":
+                    raw_state = "running"
+                elif str(pb_status).lower() == "paused":
+                    raw_state = "paused"
+            elif is_on is True and raw_state == "idle":
+                raw_state = "running"
+            mm_extra["remote_keys"] = ["channel_up", "channel_down", "volume_up", "volume_down"]
+
         return ApplianceDevice(
             uid=self.make_uid(dev_id),
             entry_id=self.entry_id,
@@ -469,6 +518,7 @@ class SmartThingsAdapter(BaseApplianceAdapter):
                 "battery": battery_pct,
                 "battery_pct": battery_pct,
                 "speed_pct": hood_speed,
+                **mm_extra,
             },
         )
 
@@ -505,26 +555,67 @@ class SmartThingsAdapter(BaseApplianceAdapter):
         )
 
         if command == CMD_START:
-            st_cmd = {
-                "component": "main",
-                "capability": op_cap,
-                "command": "setMachineState",
-                "arguments": ["run"],
-            }
+            if "mediaPlayback" in caps and op_cap == "washerOperatingState":
+                st_cmd = {"component": "main", "capability": "mediaPlayback", "command": "play", "arguments": []}
+            else:
+                st_cmd = {
+                    "component": "main",
+                    "capability": op_cap,
+                    "command": "setMachineState",
+                    "arguments": ["run"],
+                }
         elif command == CMD_PAUSE:
-            st_cmd = {
-                "component": "main",
-                "capability": op_cap,
-                "command": "setMachineState",
-                "arguments": ["pause"],
-            }
+            if "mediaPlayback" in caps and op_cap == "washerOperatingState":
+                st_cmd = {"component": "main", "capability": "mediaPlayback", "command": "pause", "arguments": []}
+            else:
+                st_cmd = {
+                    "component": "main",
+                    "capability": op_cap,
+                    "command": "setMachineState",
+                    "arguments": ["pause"],
+                }
         elif command == CMD_STOP:
+            if "mediaPlayback" in caps and op_cap == "washerOperatingState":
+                st_cmd = {"component": "main", "capability": "mediaPlayback", "command": "stop", "arguments": []}
+            else:
+                st_cmd = {
+                    "component": "main",
+                    "capability": op_cap,
+                    "command": "setMachineState",
+                    "arguments": ["stop"],
+                }
+        elif command == CMD_SET_VOLUME:
+            lvl = float(params.get("volume_level", params.get("volume_pct", params.get("volume", 0.3))))
+            pct = max(0, min(100, int(round(lvl * 100 if lvl <= 1.0 else lvl))))
+            st_cmd = {"component": "main", "capability": "audioVolume", "command": "setVolume", "arguments": [pct]}
+        elif command == CMD_SET_MUTE:
+            muted = bool(params.get("muted", True))
             st_cmd = {
                 "component": "main",
-                "capability": op_cap,
-                "command": "setMachineState",
-                "arguments": ["stop"],
+                "capability": "audioMute",
+                "command": "mute" if muted else "unmute",
+                "arguments": [],
             }
+        elif command == CMD_SELECT_SOURCE:
+            src_cap = "samsungvd.mediaInputSource" if "samsungvd.mediaInputSource" in caps else "mediaInputSource"
+            st_cmd = {
+                "component": "main",
+                "capability": src_cap,
+                "command": "setInputSource",
+                "arguments": [str(params.get("source") or params.get("program") or "HDMI1")],
+            }
+        elif command == CMD_SEND_KEY:
+            key = str(params.get("key", "")).lower()
+            if key == "channel_up":
+                st_cmd = {"component": "main", "capability": "tvChannel", "command": "channelUp", "arguments": []}
+            elif key == "channel_down":
+                st_cmd = {"component": "main", "capability": "tvChannel", "command": "channelDown", "arguments": []}
+            elif key == "volume_up":
+                st_cmd = {"component": "main", "capability": "audioVolume", "command": "volumeUp", "arguments": []}
+            elif key == "volume_down":
+                st_cmd = {"component": "main", "capability": "audioVolume", "command": "volumeDown", "arguments": []}
+            else:
+                raise ValueError(f"Unsupported SmartThings key: {key}")
         elif command in (CMD_POWER_ON, CMD_POWER_OFF):
             st_cmd = {
                 "component": "main",
@@ -533,12 +624,21 @@ class SmartThingsAdapter(BaseApplianceAdapter):
                 "arguments": [],
             }
         elif command == CMD_SET_PROGRAM:
-            st_cmd = {
-                "component": "main",
-                "capability": "samsungce.washerCycle",
-                "command": "setWasherCycle",
-                "arguments": [params.get("program")],
-            }
+            if ("mediaInputSource" in caps or "samsungvd.mediaInputSource" in caps) and "samsungce.washerCycle" not in caps:
+                src_cap = "samsungvd.mediaInputSource" if "samsungvd.mediaInputSource" in caps else "mediaInputSource"
+                st_cmd = {
+                    "component": "main",
+                    "capability": src_cap,
+                    "command": "setInputSource",
+                    "arguments": [params.get("program")],
+                }
+            else:
+                st_cmd = {
+                    "component": "main",
+                    "capability": "samsungce.washerCycle",
+                    "command": "setWasherCycle",
+                    "arguments": [params.get("program")],
+                }
         elif command == CMD_SET_TEMPERATURE:
             if "thermostatCoolingSetpoint" in caps:
                 st_cmd = {

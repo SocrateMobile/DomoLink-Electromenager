@@ -62,8 +62,49 @@ class DomoLinkProgramSelect(DomoLinkElectroEntity, SelectEntity):
         )
 
 
+_OPTION_LABELS_FR: dict[str, str] = {
+    "sound_mode": "Mode sonore",
+    "sound_program": "Programme DSP",
+    "zone2_power": "Alimentation Zone 2",
+    "zone2_source": "Source Zone 2",
+    "zone3_power": "Alimentation Zone 3",
+    "late_night": "Mode Nuit (Late Night)",
+    "night_mode": "Mode Nuit",
+    "music_optimizer": "Music Optimizer",
+    "hdmi_out": "Sortie HDMI",
+    "dimmer": "Luminosité afficheur",
+    "dynamic_eq": "Audyssey Dynamic EQ",
+    "eco_mode": "Mode Éco",
+    "enhancer": "Enhancer",
+    "pure_direct": "Pure Direct",
+    "clear_voice": "Clear Voice",
+    "bass_extension": "Extension Basses",
+    "dialog_level": "Amélioration Dialogues",
+    "loudness": "Loudness",
+    "sub_enabled": "Caisson de basses",
+    "equalizer_preset": "Égaliseur",
+    "sam_enabled": "SAM (Devialet)",
+    "room_adaptation": "Adaptation pièce",
+    "ambilight": "Ambilight",
+    "ambilight_style": "Style Ambilight",
+    "ambeo_mode": "Mode AMBEO 3D",
+    "ambeo_intensity": "Intensité AMBEO 3D",
+    "voice_enhancement": "Amélioration Voix",
+    "sound_output": "Sortie Audio",
+    "scene_mode": "Mode Image / Scène",
+    "desk_mode": "Mode Bureau (KEF)",
+    "wall_mode": "Mode Mur (KEF)",
+    "phase_correction": "Correction de phase",
+    "eq_enabled": "Égaliseur actif",
+    "eq_preset": "Preset Égaliseur",
+    "audio_output": "Sortie Audio matérielle",
+    "shutter": "Obturateur A/V (Shutter)",
+    "freeze": "Gel d'image (Freeze)",
+}
+
+
 class DomoLinkOptionSelect(DomoLinkElectroEntity, SelectEntity):
-    """Select entity for choosing an appliance cycle option (spin, dryness, etc.)."""
+    """Select entity for choosing an appliance cycle or multimedia option."""
 
     _attr_icon = "mdi:tune"
 
@@ -75,26 +116,43 @@ class DomoLinkOptionSelect(DomoLinkElectroEntity, SelectEntity):
     ) -> None:
         super().__init__(coordinator, appliance_uid, f"option_{option_key}")
         self._option_key = option_key
-        self._attr_name = option_key.replace("_", " ").capitalize()
+        self._attr_name = _OPTION_LABELS_FR.get(
+            option_key, option_key.replace("_", " ").capitalize()
+        )
 
     @property
     def options(self) -> list[str]:
         dev = self.appliance
         if dev is None:
             return []
-        return list(dev.supported_options.get(self._option_key, []))
+        return [str(v) for v in dev.supported_options.get(self._option_key, [])]
 
     @property
     def current_option(self) -> str | None:
         dev = self.appliance
         if dev is None:
             return None
+        opts = self.options
         if self._option_key == "spin_speed":
-            return dev.spin_speed
-        if self._option_key == "dryness_level":
-            return dev.dryness_level
-        val = dev.extra.get(self._option_key)
-        return str(val) if val is not None else None
+            val: object = dev.spin_speed
+        elif self._option_key == "dryness_level":
+            val = dev.dryness_level
+        else:
+            val = dev.extra.get(self._option_key)
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            if "on" in opts and "off" in opts:
+                return "on" if val else "off"
+            if "true" in opts and "false" in opts:
+                return "true" if val else "false"
+        sval = str(val)
+        if sval in opts:
+            return sval
+        for opt in opts:
+            if opt.lower() == sval.lower():
+                return opt
+        return None
 
     async def async_select_option(self, option: str) -> None:
         await self.coordinator.async_execute_command(

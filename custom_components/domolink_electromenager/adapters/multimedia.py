@@ -1,6 +1,6 @@
-"""Local Multimedia adapters: Onkyo/Pioneer (eISCP), Denon/Marantz (AVR/HEOS),
-Sonos (UPnP/SOAP), Devialet (IP Control), Yamaha MusicCast (YXC),
-PJLink Projectors, LG webOS TV, and Sony Bravia TV.
+"""Local Multimedia adapters: Onkyo/Pioneer/Integra (eISCP), Denon/Marantz (AVR/HEOS),
+Sonos (UPnP/SOAP), Devialet (IP Control v1), Yamaha MusicCast (YXC),
+PJLink Projectors (Class 1/2), LG webOS TV (SSAP), and Sony Bravia TV (JSON-RPC/IRCC).
 """
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import hashlib
 import json
 import re
 import struct
+import xml.etree.ElementTree as ET
 from typing import Any
 
 import aiohttp
@@ -19,11 +20,17 @@ from ..const import (
     CMD_POWER_OFF,
     CMD_POWER_ON,
     CMD_PREVIOUS_TRACK,
+    CMD_RECALL_PRESET,
     CMD_SELECT_SOURCE,
+    CMD_SEND_KEY,
     CMD_SET_MUTE,
+    CMD_SET_NUMERIC,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
+    CMD_SET_REPEAT,
+    CMD_SET_SHUFFLE,
     CMD_SET_VOLUME,
+    CMD_SET_ZONE,
     CMD_START,
     CMD_STOP,
     CONF_API_KEY,
@@ -31,7 +38,7 @@ from ..const import (
     CONF_PORT,
     CONF_TOKEN,
 )
-from ..models import ApplianceCategory, ApplianceDevice
+from ..models import ApplianceAlert, ApplianceCategory, ApplianceDevice, ConsumableItem
 from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 
 
@@ -44,6 +51,19 @@ def _clean_host(config: dict[str, Any]) -> str:
     return host.split("/")[0].split(":")[0]
 
 
+def _vol_pct(params: dict[str, Any], default: int = 30) -> int:
+    vol = params.get("volume_level", params.get("volume_pct", params.get("volume", default)))
+    fval = float(vol)
+    pct = int(round(fval * 100)) if fval <= 1.0 else int(round(fval))
+    return max(0, min(100, pct))
+
+
+def _bool_opt(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in ("on", "true", "1", "yes")
+
+
 # ===========================================================================
 # 1. Onkyo / Pioneer / Integra — Official eISCP TCP protocol (port 60128)
 # ===========================================================================
@@ -53,40 +73,65 @@ _EISCP_SOURCES: dict[str, str] = {
     "01": "CBL/SAT",
     "02": "GAME",
     "03": "AUX",
+    "05": "PC",
     "10": "BD/DVD",
     "11": "STRM BOX",
     "12": "TV",
     "22": "PHONO",
     "23": "CD",
     "24": "FM",
+    "25": "AM",
     "2B": "NET",
     "2E": "BLUETOOTH",
 }
 _EISCP_SOURCE_CODES = {v.upper(): k for k, v in _EISCP_SOURCES.items()}
 
+# Listening modes verified from Onkyo_Controller.apk (DEMO-AVR.xml)
 _EISCP_LISTENING_MODES: dict[str, str] = {
     "00": "Stereo",
     "01": "Direct",
+    "04": "THX",
     "0C": "All Ch Stereo",
     "11": "Pure Audio",
     "40": "Dolby Surround",
-    "42": "THX Cinema",
     "80": "DTS Neural:X",
+    "MOVIE": "Movie/TV",
+    "MUSIC": "Music",
+    "GAME": "Game",
 }
 _EISCP_LMD_CODES = {v.lower(): k for k, v in _EISCP_LISTENING_MODES.items()}
+_EISCP_LMD_CODES.update(
+    {
+        "movie": "MOVIE",
+        "movie/tv": "MOVIE",
+        "music": "MUSIC",
+        "game": "GAME",
+        "stereo": "00",
+        "direct": "01",
+        "thx": "04",
+        "all ch stereo": "0C",
+        "pure audio": "11",
+        "dolby surround": "40",
+        "dts neural:x": "80",
+    }
+)
 
-_DENON_SOUND_MODES = [
-    "AUTO",
-    "DIRECT",
-    "STEREO",
-    "DOLBY DIGITAL",
-    "DTS SURROUND",
-    "MCH STEREO",
-    "MOVIE",
-    "GAME",
-    "JAZZ CLUB",
-    "MATRIX",
-]
+_EISCP_OSD_KEYS: dict[str, str] = {
+    "up": "OSDUP",
+    "down": "OSDDOWN",
+    "left": "OSDLEFT",
+    "right": "OSDRIGHT",
+    "select": "OSDENTER",
+    "enter": "OSDENTER",
+    "back": "OSDEXIT",
+    "exit": "OSDEXIT",
+    "home": "OSDHOME",
+    "menu": "OSDMENU",
+    "quick": "OSDQUICK",
+    "info": "DIF00",
+    "ch_up": "PRSUP",
+    "ch_down": "PRSDOWN",
+}
 
 
 def build_eiscp_packet(command: str) -> bytes:
@@ -96,13 +141,97 @@ def build_eiscp_packet(command: str) -> bytes:
     return header + iscp_msg
 
 
+def parse_eiscp_frames(raw: bytes) -> list[str]:
+    """Extract all ISCP payloads (without '!1' prefix and terminators) from a raw TCP buffer."""
+    frames: list[str] = []
+    pos = 0
+    while True:
+        idx = raw.find(b"!1", pos)
+        if idx == -1:
+            break
+        end_r = raw.find(b"\r", idx + 2)
+        end_sub = raw.find(b"\x1a", idx + 2)
+        ends = [e for e in (end_r, end_sub) if e != -1]
+        end = min(ends) if ends else len(raw)
+        payload = raw[idx + 2 : end].decode("utf-8", errors="ignore").strip()
+        if payload:
+            frames.append(payload)
+        pos = end + 1
+    return frames
+
+
 def parse_eiscp_response(raw: bytes) -> str | None:
-    """Extract ISCP command payload (without '!1' prefix and CRLF) from eISCP frame."""
-    idx = raw.find(b"!1")
-    if idx == -1:
-        return None
-    payload = raw[idx + 2 :].split(b"\r")[0].split(b"\x1a")[0]
-    return payload.decode("ascii", errors="ignore").strip()
+    """Extract the first ISCP command payload from an eISCP frame."""
+    frames = parse_eiscp_frames(raw)
+    return frames[0] if frames else None
+
+
+def parse_onkyo_nri_xml(xml_text: str) -> dict[str, Any]:
+    """Parse Onkyo !1NRI XML profile (model, volmax per zone, active selectors, controls)."""
+    profile: dict[str, Any] = {
+        "model": "Onkyo / Pioneer AVR (eISCP)",
+        "friendly_name": "",
+        "main_volmax": 200,
+        "zone2_enabled": True,
+        "zone2_volmax": 200,
+        "zone3_enabled": False,
+        "selectors": dict(_EISCP_SOURCES),
+        "has_tone": True,
+        "has_center": True,
+        "has_subwoofer": True,
+        "has_dialog": True,
+        "has_hdmi_out": True,
+    }
+    start = xml_text.find("<")
+    if start == -1:
+        return profile
+    try:
+        root = ET.fromstring(xml_text[start:])
+    except ET.ParseError:
+        return profile
+
+    dev = root.find("device")
+    if dev is None:
+        return profile
+
+    model = (dev.findtext("model") or dev.attrib.get("id") or "").strip()
+    brand = (dev.findtext("brand") or "Onkyo").strip()
+    friendly = (dev.findtext("friendlyname") or "").strip()
+    if model:
+        profile["model"] = f"{brand} {model}" if brand.lower() not in model.lower() else model
+    if friendly:
+        profile["friendly_name"] = friendly
+
+    for z in dev.findall("./zonelist/zone"):
+        zid = z.attrib.get("id")
+        val = z.attrib.get("value", "0")
+        vmax_raw = z.attrib.get("volmax", "0")
+        vmax = int(vmax_raw) if vmax_raw.isdigit() and int(vmax_raw) > 0 else 200
+        if zid == "1":
+            profile["main_volmax"] = vmax
+        elif zid == "2":
+            profile["zone2_enabled"] = val == "1"
+            profile["zone2_volmax"] = vmax
+        elif zid == "3":
+            profile["zone3_enabled"] = val == "1"
+
+    selectors: dict[str, str] = {}
+    for sel in dev.findall("./selectorlist/selector"):
+        sid = sel.attrib.get("id", "").upper()
+        if sel.attrib.get("value") == "1" and sid and sid != "80":
+            sname = sel.attrib.get("name", "").strip() or _EISCP_SOURCES.get(sid, sid)
+            selectors[sid] = sname
+    if selectors:
+        profile["selectors"] = selectors
+
+    return profile
+
+
+def _encode_onkyo_signed_hex(val: int, lo: int, hi: int) -> str:
+    v = max(lo, min(hi, int(round(val))))
+    if v == 0:
+        return "00"
+    return f"+{v:X}" if v > 0 else f"-{abs(v):X}"
 
 
 class OnkyoAdapter(BaseApplianceAdapter):
@@ -116,47 +245,205 @@ class OnkyoAdapter(BaseApplianceAdapter):
         super().__init__(session, config, entry_id)
         self._host = _clean_host(config)
         self._port = int(config.get(CONF_PORT) or 60128)
+        self._lock = asyncio.Lock()
+        self._nri_profile: dict[str, Any] | None = None
+        self._last_power_on: bool = False
 
-    async def _eiscp_command(self, cmd: str, expect_reply: bool = True) -> str | None:
+    async def _eiscp_batch(
+        self,
+        commands: list[str],
+        expect_prefixes: tuple[str, ...] = (),
+        read_timeout: float = 2.0,
+    ) -> dict[str, str]:
+        """Execute one or more eISCP commands over a single locked TCP connection."""
         if not self._host:
             raise AdapterConnectionError("Onkyo local host IP is required")
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self._host, self._port), timeout=4.0
-            )
+        async with self._lock:
             try:
-                writer.write(build_eiscp_packet(cmd))
-                await writer.drain()
-                if not expect_reply:
-                    return None
-                data = await asyncio.wait_for(reader.read(512), timeout=3.0)
-                return parse_eiscp_response(data)
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(self._host, self._port), timeout=4.0
+                )
+            except (OSError, TimeoutError) as err:
+                raise AdapterConnectionError(
+                    f"Onkyo eISCP error ({self._host}:{self._port}): {err}"
+                ) from err
+
+            results: dict[str, str] = {}
+            wanted = set(expect_prefixes)
+            try:
+                for idx, cmd in enumerate(commands):
+                    writer.write(build_eiscp_packet(cmd))
+                    await writer.drain()
+                    if idx + 1 < len(commands):
+                        await asyncio.sleep(0.03)
+
+                if not wanted:
+                    await asyncio.sleep(0.05)
+                    return results
+
+                deadline = asyncio.get_running_loop().time() + read_timeout
+                buf = b""
+                while wanted and asyncio.get_running_loop().time() < deadline:
+                    rem = max(0.05, deadline - asyncio.get_running_loop().time())
+                    try:
+                        chunk = await asyncio.wait_for(reader.read(8192), timeout=min(0.6, rem))
+                    except TimeoutError:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    for frame in parse_eiscp_frames(buf):
+                        prefix = frame[:3].upper()
+                        if prefix in wanted:
+                            results[prefix] = frame
+                            wanted.discard(prefix)
+                    # Keep only trailing incomplete fragment
+                    last_cr = max(buf.rfind(b"\r"), buf.rfind(b"\x1a"))
+                    if last_cr != -1:
+                        buf = buf[last_cr + 1 :]
+                return results
+            except (OSError, TimeoutError) as err:
+                raise AdapterConnectionError(
+                    f"Onkyo eISCP I/O error ({self._host}:{self._port}): {err}"
+                ) from err
             finally:
                 writer.close()
-                await writer.wait_closed()
-        except (OSError, TimeoutError) as err:
-            raise AdapterConnectionError(f"Onkyo eISCP error ({self._host}:{self._port}): {err}") from err
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+
+    async def _eiscp_command(self, cmd: str, expect_reply: bool = True) -> str | None:
+        prefix = cmd[:3].upper()
+        res = await self._eiscp_batch(
+            [cmd],
+            expect_prefixes=(prefix,) if expect_reply else (),
+            read_timeout=2.5 if prefix == "NRI" else 1.5,
+        )
+        return res.get(prefix)
+
+    async def _ensure_nri_profile(self) -> dict[str, Any]:
+        if self._nri_profile is not None:
+            return self._nri_profile
+        try:
+            nri_raw = await self._eiscp_command("NRIQSTN", expect_reply=True)
+            if nri_raw and "<" in nri_raw:
+                self._nri_profile = parse_onkyo_nri_xml(nri_raw[3:])
+                return self._nri_profile
+        except AdapterConnectionError:
+            pass
+        self._nri_profile = parse_onkyo_nri_xml("")
+        return self._nri_profile
 
     async def async_authenticate(self) -> dict[str, Any] | None:
         if not self._host:
             raise AdapterAuthError("Adresse IP locale requise pour Onkyo / Pioneer")
-        await self._eiscp_command("PWRQSTN")
+        await self._eiscp_command("PWRQSTN", expect_reply=True)
         return None
 
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
-        pwr = await self._eiscp_command("PWRQSTN") or "PWR00"
-        mvl = await self._eiscp_command("MVLQSTN") or "MVL00"
-        amt = await self._eiscp_command("AMTQSTN") or "AMT00"
-        sli = await self._eiscp_command("SLIQSTN") or "SLI10"
+        profile = await self._ensure_nri_profile()
+        queries = [
+            "PWRQSTN",
+            "MVLQSTN",
+            "AMTQSTN",
+            "SLIQSTN",
+            "LMDQSTN",
+            "ZPWQSTN",
+            "ZVLQSTN",
+            "ZMTQSTN",
+            "SLZQSTN",
+            "LTNQSTN",
+            "MOTQSTN",
+            "HDOQSTN",
+            "DIMQSTN",
+            "IFAQSTN",
+            "IFVQSTN",
+            "NTIQSTN",
+            "NATQSTN",
+            "NALQSTN",
+        ]
+        res = await self._eiscp_batch(
+            queries,
+            expect_prefixes=("PWR", "MVL", "AMT", "SLI", "LMD", "ZPW", "ZVL", "ZMT", "SLZ", "LTN", "MOT", "HDO", "DIM", "IFA", "IFV", "NTI", "NAT", "NAL"),
+            read_timeout=1.6,
+        )
 
+        pwr = res.get("PWR", "PWR00")
         is_on = pwr.endswith("01")
+        self._last_power_on = is_on
+
+        main_volmax = max(1, int(profile.get("main_volmax", 200)))
+        mvl = res.get("MVL", "MVL00")
+        mvl_hex = mvl[3:5].upper() if len(mvl) >= 5 else "00"
         try:
-            vol_pct = min(100, int(mvl[3:5], 16)) if len(mvl) >= 5 else 0
+            raw_vol = int(mvl_hex, 16) if mvl_hex != "N/" else 0
+            vol_pct = max(0, min(100, int(round((raw_vol / main_volmax) * 100))))
         except ValueError:
             vol_pct = 0
-        is_muted = amt.endswith("01")
+
+        is_muted = res.get("AMT", "AMT00").endswith("01")
+        selectors: dict[str, str] = profile.get("selectors") or _EISCP_SOURCES
+        sli = res.get("SLI", "SLI10")
         src_code = sli[3:5].upper() if len(sli) >= 5 else "10"
-        source = _EISCP_SOURCES.get(src_code, src_code)
+        source = selectors.get(src_code, _EISCP_SOURCES.get(src_code, src_code))
+        source_list = list(selectors.values())
+
+        lmd = res.get("LMD", "LMD00")
+        lmd_code = lmd[3:].upper() if len(lmd) > 3 else "00"
+        sound_mode = _EISCP_LISTENING_MODES.get(lmd_code, "Stereo")
+
+        z2_on = res.get("ZPW", "ZPW00").endswith("01")
+        z2_vmax = max(1, int(profile.get("zone2_volmax", main_volmax)))
+        zvl = res.get("ZVL", "ZVL00")
+        try:
+            z2_raw = int(zvl[3:5], 16) if len(zvl) >= 5 and zvl[3:5].upper() != "N/" else 0
+            z2_vol_pct = max(0, min(100, int(round((z2_raw / z2_vmax) * 100))))
+        except ValueError:
+            z2_vol_pct = 0
+        z2_muted = res.get("ZMT", "ZMT00").endswith("01")
+        slz = res.get("SLZ", "SLZ2B")
+        z2_src_code = slz[3:5].upper() if len(slz) >= 5 else "2B"
+        z2_source = selectors.get(z2_src_code, _EISCP_SOURCES.get(z2_src_code, z2_src_code))
+
+        ltn_map = {"00": "off", "01": "low", "02": "high"}
+        late_night = ltn_map.get(res.get("LTN", "LTN00")[3:5], "off")
+        music_opt = "on" if res.get("MOT", "MOT00").endswith("01") else "off"
+        hdo_map = {"00": "Main", "01": "Sub", "02": "Both"}
+        hdmi_out = hdo_map.get(res.get("HDO", "HDO00")[3:5], "Main")
+        dim_map = {"00": "Bright", "01": "Dim", "02": "Dark", "03": "Off"}
+        dimmer = dim_map.get(res.get("DIM", "DIM00")[3:5], "Bright")
+
+        friendly = profile.get("friendly_name") or profile.get("model") or f"Ampli Onkyo ({self._host})"
+        sound_modes = list(_EISCP_LISTENING_MODES.values())
+        supported_options: dict[str, list[str]] = {
+            "sound_mode": sound_modes,
+            "late_night": ["off", "low", "high"],
+            "music_optimizer": ["on", "off"],
+            "hdmi_out": ["Main", "Sub", "Both"],
+            "dimmer": ["Bright", "Dim", "Dark", "Off"],
+        }
+        if profile.get("zone2_enabled", True):
+            supported_options["zone2_power"] = ["on", "off"]
+            supported_options["zone2_source"] = source_list
+
+        numeric_controls: dict[str, dict[str, Any]] = {
+            "bass": {"label": "Graves (Bass)", "value": 0, "min": -10, "max": 10, "step": 1, "unit": "dB"},
+            "treble": {"label": "Aigus (Treble)", "value": 0, "min": -10, "max": 10, "step": 1, "unit": "dB"},
+            "center_level": {"label": "Niveau Centrale", "value": 0, "min": -12, "max": 12, "step": 1, "unit": "dB"},
+            "subwoofer_level": {"label": "Niveau Caisson", "value": 0, "min": -15, "max": 12, "step": 1, "unit": "dB"},
+            "dialogue_level": {"label": "Amélioration Dialogues", "value": 0, "min": 0, "max": 5, "step": 1},
+            "sleep_minutes": {"label": "Minuterie veille", "value": 0, "min": 0, "max": 90, "step": 15, "unit": "min"},
+        }
+        if profile.get("zone2_enabled", True):
+            numeric_controls["zone2_volume"] = {
+                "label": "Volume Zone 2",
+                "value": z2_vol_pct,
+                "min": 0,
+                "max": 100,
+                "step": 1,
+                "unit": "%",
+            }
 
         return [
             ApplianceDevice(
@@ -166,29 +453,54 @@ class OnkyoAdapter(BaseApplianceAdapter):
                 brand=self.brand_key,
                 brand_display=self.display_name,
                 adapter=self.__class__.__name__,
-                model="Onkyo / Pioneer AVR (eISCP)",
-                name=f"Ampli Onkyo ({self._host})",
+                model=str(profile.get("model") or "Onkyo / Pioneer AVR (eISCP)"),
+                name=friendly,
                 category=ApplianceCategory.AVR,
                 connection_mode="local",
                 online=True,
                 state="running" if is_on else "idle",
                 program_name=source,
+                program_phase=sound_mode if is_on else "Veille",
                 supports_power=True,
+                supports_start_pause=True,
+                supports_stop=True,
                 is_on=is_on,
-                supported_programs=list(_EISCP_SOURCES.values()),
-                supported_options={
-                    "sound_mode": list(_EISCP_LISTENING_MODES.values()),
-                    "zone2_power": ["on", "off"],
-                    "late_night": ["off", "low", "high"],
-                },
+                supported_programs=source_list,
+                supported_options=supported_options,
                 extra={
                     "volume_level": round(vol_pct / 100.0, 2),
                     "volume_pct": vol_pct,
+                    "volume_max": main_volmax,
                     "is_volume_muted": is_muted,
                     "source": source,
-                    "source_list": list(_EISCP_SOURCES.values()),
-                    "sound_mode": "Stereo",
-                    "zone2_power": False,
+                    "source_list": source_list,
+                    "sound_mode": sound_mode,
+                    "sound_mode_list": sound_modes,
+                    "zone2_power": "on" if z2_on else "off",
+                    "zone2_source": z2_source,
+                    "late_night": late_night,
+                    "music_optimizer": music_opt,
+                    "hdmi_out": hdmi_out,
+                    "dimmer": dimmer,
+                    "audio_format": res.get("IFA", "")[3:] or None,
+                    "video_format": res.get("IFV", "")[3:] or None,
+                    "media_title": res.get("NTI", "")[3:] or None,
+                    "media_artist": res.get("NAT", "")[3:] or None,
+                    "media_album": res.get("NAL", "")[3:] or None,
+                    "numeric_controls": numeric_controls,
+                    "zones_audio": [
+                        {
+                            "zone": 2,
+                            "name": "Zone 2",
+                            "is_on": z2_on,
+                            "volume_pct": z2_vol_pct,
+                            "muted": z2_muted,
+                            "source": z2_source,
+                        }
+                    ]
+                    if profile.get("zone2_enabled", True)
+                    else [],
+                    "remote_keys": list(_EISCP_OSD_KEYS.keys()),
                 },
             )
         ]
@@ -197,34 +509,118 @@ class OnkyoAdapter(BaseApplianceAdapter):
         self, appliance_id: str, command: str, params: dict[str, Any] | None = None
     ) -> None:
         params = params or {}
+        profile = self._nri_profile or parse_onkyo_nri_xml("")
+        main_volmax = max(1, int(profile.get("main_volmax", 200)))
+        selectors: dict[str, str] = profile.get("selectors") or _EISCP_SOURCES
+        rev_selectors = {v.upper(): k for k, v in selectors.items()}
+        rev_selectors.update(_EISCP_SOURCE_CODES)
+
         if command == CMD_POWER_ON:
             await self._eiscp_command("PWR01", expect_reply=False)
+            self._last_power_on = True
         elif command == CMD_POWER_OFF:
             await self._eiscp_command("PWR00", expect_reply=False)
+            self._last_power_on = False
+        elif command == CMD_START:
+            if not self._last_power_on:
+                await self._eiscp_batch(["PWR01", "NTCPLAY"])
+                self._last_power_on = True
+            else:
+                await self._eiscp_command("NTCPLAY", expect_reply=False)
+        elif command == CMD_PAUSE:
+            await self._eiscp_command("NTCPAUSE", expect_reply=False)
+        elif command == CMD_STOP:
+            await self._eiscp_command("NTCSTOP", expect_reply=False)
+        elif command == CMD_NEXT_TRACK:
+            await self._eiscp_command("NTCTRUP", expect_reply=False)
+        elif command == CMD_PREVIOUS_TRACK:
+            await self._eiscp_command("NTCTRDN", expect_reply=False)
         elif command == CMD_SET_VOLUME:
-            vol = params.get("volume_level", params.get("volume_pct", 30))
-            pct = int(float(vol) * 100) if float(vol) <= 1.0 else int(vol)
-            pct = max(0, min(100, pct))
-            await self._eiscp_command(f"MVL{pct:02X}", expect_reply=False)
+            pct = _vol_pct(params)
+            raw = max(0, min(main_volmax, int(round((pct / 100.0) * main_volmax))))
+            await self._eiscp_command(f"MVL{raw:02X}", expect_reply=False)
         elif command == CMD_SET_MUTE:
-            muted = bool(params.get("muted", True))
-            await self._eiscp_command("AMT01" if muted else "AMT00", expect_reply=False)
+            await self._eiscp_command(
+                "AMT01" if _bool_opt(params.get("muted", True)) else "AMT00",
+                expect_reply=False,
+            )
         elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
             src = str(params.get("source") or params.get("program") or "BD/DVD").upper()
-            code = _EISCP_SOURCE_CODES.get(src, src[:2])
-            await self._eiscp_command(f"SLI{code}", expect_reply=False)
+            code = rev_selectors.get(src, src[:2])
+            cmds = ["PWR01", f"SLI{code}"] if not self._last_power_on else [f"SLI{code}"]
+            await self._eiscp_batch(cmds)
+            self._last_power_on = True
+        elif command == CMD_RECALL_PRESET:
+            preset = int(params.get("preset", 1))
+            await self._eiscp_command(f"PRS{max(1, min(40, preset)):02X}", expect_reply=False)
+        elif command == CMD_SEND_KEY:
+            key = str(params.get("key", "")).lower()
+            cmd_str = _EISCP_OSD_KEYS.get(key)
+            if not cmd_str:
+                raise ValueError(f"Unsupported Onkyo remote key: {key}")
+            await self._eiscp_command(cmd_str, expect_reply=False)
+        elif command == CMD_SET_ZONE:
+            zone = int(params.get("zone", 2))
+            z_cmds: list[str] = []
+            if "power" in params:
+                p_on = _bool_opt(params["power"])
+                z_cmds.append(("ZPW01" if p_on else "ZPW00") if zone == 2 else ("PW301" if p_on else "PW300"))
+            if "volume_pct" in params or "volume_level" in params:
+                z_vmax = max(1, int(profile.get("zone2_volmax", main_volmax)))
+                z_raw = max(0, min(z_vmax, int(round((_vol_pct(params) / 100.0) * z_vmax))))
+                z_cmds.append(f"{'ZVL' if zone == 2 else 'VL3'}{z_raw:02X}")
+            if "muted" in params:
+                m_on = _bool_opt(params["muted"])
+                z_cmds.append(("ZMT01" if m_on else "ZMT00") if zone == 2 else ("MT301" if m_on else "MT300"))
+            if "source" in params:
+                sc = rev_selectors.get(str(params["source"]).upper(), "2B")
+                z_cmds.append(f"{'SLZ' if zone == 2 else 'SL3'}{sc}")
+            if z_cmds:
+                await self._eiscp_batch(z_cmds)
+        elif command == CMD_SET_NUMERIC:
+            ctrl = str(params.get("control", ""))
+            val = float(params.get("value", 0))
+            if ctrl == "bass":
+                await self._eiscp_command(f"CTLB{_encode_onkyo_signed_hex(int(val), -10, 10)}", expect_reply=False)
+            elif ctrl == "treble":
+                await self._eiscp_command(f"CTLT{_encode_onkyo_signed_hex(int(val), -10, 10)}", expect_reply=False)
+            elif ctrl == "center_level":
+                await self._eiscp_command(f"CLV{_encode_onkyo_signed_hex(int(val), -12, 12)}", expect_reply=False)
+            elif ctrl == "subwoofer_level":
+                await self._eiscp_command(f"SWL{_encode_onkyo_signed_hex(int(val), -15, 12)}", expect_reply=False)
+            elif ctrl == "dialogue_level":
+                await self._eiscp_command(f"VOC{max(0, min(5, int(val))):02d}", expect_reply=False)
+            elif ctrl == "zone2_volume":
+                z_vmax = max(1, int(profile.get("zone2_volmax", main_volmax)))
+                z_raw = max(0, min(z_vmax, int(round((max(0, min(100, val)) / 100.0) * z_vmax))))
+                await self._eiscp_command(f"ZVL{z_raw:02X}", expect_reply=False)
+            elif ctrl == "sleep_minutes":
+                mins = max(0, min(90, int(val)))
+                await self._eiscp_command("SLPOFF" if mins == 0 else f"SLP{mins:02X}", expect_reply=False)
+            else:
+                raise ValueError(f"Unsupported Onkyo numeric control: {ctrl}")
         elif command == CMD_SET_OPTION:
             opt = str(params.get("option", ""))
             val = str(params.get("value", ""))
-            if opt == "sound_mode":
+            if opt in ("sound_mode", "listening_mode"):
                 code = _EISCP_LMD_CODES.get(val.lower(), "00")
                 await self._eiscp_command(f"LMD{code}", expect_reply=False)
             elif opt == "zone2_power":
-                is_on = val.lower() in ("on", "true", "1")
-                await self._eiscp_command("ZPW01" if is_on else "ZPW00", expect_reply=False)
+                await self._eiscp_command("ZPW01" if _bool_opt(val) else "ZPW00", expect_reply=False)
+            elif opt == "zone2_source":
+                sc = rev_selectors.get(val.upper(), val[:2].upper())
+                await self._eiscp_command(f"SLZ{sc}", expect_reply=False)
             elif opt == "late_night":
                 ln_map = {"off": "00", "low": "01", "high": "02"}
                 await self._eiscp_command(f"LTN{ln_map.get(val.lower(), '00')}", expect_reply=False)
+            elif opt == "music_optimizer":
+                await self._eiscp_command("MOT01" if _bool_opt(val) else "MOT00", expect_reply=False)
+            elif opt == "hdmi_out":
+                h_map = {"main": "00", "sub": "01", "both": "02"}
+                await self._eiscp_command(f"HDO{h_map.get(val.lower(), '00')}", expect_reply=False)
+            elif opt == "dimmer":
+                d_map = {"bright": "00", "dim": "01", "dark": "02", "off": "03"}
+                await self._eiscp_command(f"DIM{d_map.get(val.lower(), '00')}", expect_reply=False)
             else:
                 raise ValueError(f"Unsupported Onkyo option: {opt}")
         else:
@@ -232,14 +628,41 @@ class OnkyoAdapter(BaseApplianceAdapter):
 
 
 # ===========================================================================
-# 2. Denon / Marantz — Local AVR HTTP XML API + HEOS
+# 2. Denon / Marantz — AppCommand.xml + Legacy HTTP + HEOS CLI (port 1255)
 # ===========================================================================
 
-_DENON_SOURCES = ["CBL/SAT", "DVD", "BD", "GAME", "AUX1", "MPLAY", "TV", "TUNER", "NET", "BT"]
+_DENON_SOURCES = ["CBL/SAT", "DVD", "BD", "GAME", "AUX1", "MPLAY", "TV", "TUNER", "NET", "BT", "PHONO", "CD"]
+_DENON_SOUND_MODES = [
+    "AUTO",
+    "DIRECT",
+    "PURE DIRECT",
+    "STEREO",
+    "DOLBY DIGITAL",
+    "DTS SURROUND",
+    "MCH STEREO",
+    "MOVIE",
+    "MUSIC",
+    "GAME",
+    "ROCK ARENA",
+    "JAZZ CLUB",
+    "CLASSIC CONCERT",
+    "MATRIX",
+    "VIRTUAL",
+]
+_DENON_KEYS = {
+    "up": "MNCUP",
+    "down": "MNCDN",
+    "left": "MNCLT",
+    "right": "MNCRT",
+    "select": "MNENT",
+    "back": "MNRTN",
+    "menu": "MNMEN%20ON",
+    "info": "MNINF",
+}
 
 
 class DenonAdapter(BaseApplianceAdapter):
-    """Local HTTP/XML adapter for Denon / Marantz AVR & HEOS receivers."""
+    """Local HTTP/XML (AppCommand.xml + legacy) & HEOS adapter for Denon / Marantz."""
 
     brand_key = "denon"
     display_name = "Denon"
@@ -250,8 +673,8 @@ class DenonAdapter(BaseApplianceAdapter):
         self._host = _clean_host(config)
         self._port = int(config.get(CONF_PORT) or 80)
 
-    def _url(self, path: str) -> str:
-        return f"http://{self._host}:{self._port}{path}"
+    def _url(self, path: str, port: int | None = None) -> str:
+        return f"http://{self._host}:{port or self._port}{path}"
 
     async def _get_text(self, path: str) -> str:
         if not self._host:
@@ -275,7 +698,14 @@ class DenonAdapter(BaseApplianceAdapter):
     async def async_authenticate(self) -> dict[str, Any] | None:
         if not self._host:
             raise AdapterAuthError("Adresse IP locale requise pour Denon / Marantz")
-        await self._get_text("/goform/formMainZone_MainZoneXmlStatusLite.xml")
+        try:
+            await self._get_text("/goform/formMainZone_MainZoneXmlStatusLite.xml")
+        except AdapterConnectionError:
+            # Fallback to modern Denon/Marantz AppCommand.xml (post-2020 AVR)
+            body = '<?xml version="1.0" encoding="utf-8"?><tx><cmd id="1">GetAllZonePowerStatus</cmd></tx>'
+            async with self.session.post(self._url("/goform/AppCommand.xml", 8080), data=body) as resp:
+                if resp.status >= 400:
+                    raise AdapterConnectionError(f"Denon AppCommand HTTP error {resp.status}")
         return None
 
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
@@ -286,12 +716,12 @@ class DenonAdapter(BaseApplianceAdapter):
         mute = self._xml_val(xml, "Mute", "off").lower() == "on"
         vol_raw = self._xml_val(xml, "MasterVolume", "-40.0")
         try:
-            # Denon MasterVolume is in dB from -80.0 to +18.0 -> map to 0..100
             vol_db = float(vol_raw)
             vol_pct = max(0, min(100, int(round(vol_db + 80.0))))
         except ValueError:
             vol_pct = 0
         friendly = self._xml_val(xml, "FriendlyName") or f"Denon / Marantz ({self._host})"
+        sound_mode = self._xml_val(xml, "selectSurround", "AUTO")
 
         return [
             ApplianceDevice(
@@ -308,12 +738,16 @@ class DenonAdapter(BaseApplianceAdapter):
                 online=True,
                 state="running" if is_on else "idle",
                 program_name=source,
+                program_phase=sound_mode if is_on else "Veille",
                 supports_power=True,
+                supports_start_pause=True,
+                supports_stop=True,
                 is_on=is_on,
                 supported_programs=list(_DENON_SOURCES),
                 supported_options={
                     "sound_mode": list(_DENON_SOUND_MODES),
                     "zone2_power": ["on", "off"],
+                    "zone3_power": ["on", "off"],
                     "dynamic_eq": ["on", "off"],
                     "eco_mode": ["on", "auto", "off"],
                 },
@@ -323,7 +757,21 @@ class DenonAdapter(BaseApplianceAdapter):
                     "is_volume_muted": mute,
                     "source": source,
                     "source_list": list(_DENON_SOURCES),
-                    "sound_mode": self._xml_val(xml, "selectSurround", "AUTO"),
+                    "sound_mode": sound_mode,
+                    "sound_mode_list": list(_DENON_SOUND_MODES),
+                    "zone2_power": "off",
+                    "zone3_power": "off",
+                    "dynamic_eq": "on",
+                    "eco_mode": "auto",
+                    "numeric_controls": {
+                        "bass": {"label": "Graves (Bass)", "value": 0, "min": -6, "max": 6, "step": 1, "unit": "dB"},
+                        "treble": {"label": "Aigus (Treble)", "value": 0, "min": -6, "max": 6, "step": 1, "unit": "dB"},
+                        "subwoofer_level": {"label": "Niveau Caisson", "value": 0, "min": -12, "max": 12, "step": 1, "unit": "dB"},
+                        "center_level": {"label": "Niveau Centrale", "value": 0, "min": -12, "max": 12, "step": 1, "unit": "dB"},
+                        "zone2_volume": {"label": "Volume Zone 2", "value": 30, "min": 0, "max": 98, "step": 1, "unit": "%"},
+                        "sleep_minutes": {"label": "Minuterie veille", "value": 0, "min": 0, "max": 120, "step": 15, "unit": "min"},
+                    },
+                    "remote_keys": list(_DENON_KEYS.keys()),
                 },
             )
         ]
@@ -336,32 +784,64 @@ class DenonAdapter(BaseApplianceAdapter):
             await self._get_text("/goform/formiPhoneAppDirect.xml?PWON")
         elif command == CMD_POWER_OFF:
             await self._get_text("/goform/formiPhoneAppDirect.xml?PWSTANDBY")
+        elif command == CMD_START:
+            await self._get_text("/goform/formiPhoneAppDirect.xml?NS9A")
+        elif command == CMD_PAUSE:
+            await self._get_text("/goform/formiPhoneAppDirect.xml?NS9B")
+        elif command == CMD_STOP:
+            await self._get_text("/goform/formiPhoneAppDirect.xml?NS9C")
+        elif command == CMD_NEXT_TRACK:
+            await self._get_text("/goform/formiPhoneAppDirect.xml?NS9D")
+        elif command == CMD_PREVIOUS_TRACK:
+            await self._get_text("/goform/formiPhoneAppDirect.xml?NS9E")
         elif command == CMD_SET_VOLUME:
-            vol = params.get("volume_level", params.get("volume_pct", 40))
-            pct = int(float(vol) * 100) if float(vol) <= 1.0 else int(vol)
-            pct = max(0, min(98, pct))
+            pct = max(0, min(98, _vol_pct(params, 40)))
             await self._get_text(f"/goform/formiPhoneAppDirect.xml?MV{pct:02d}")
         elif command == CMD_SET_MUTE:
-            muted = bool(params.get("muted", True))
             await self._get_text(
-                f"/goform/formiPhoneAppDirect.xml?MU{'ON' if muted else 'OFF'}"
+                f"/goform/formiPhoneAppDirect.xml?MU{'ON' if _bool_opt(params.get('muted', True)) else 'OFF'}"
             )
         elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
             src = str(params.get("source") or params.get("program") or "BD").upper()
             await self._get_text(f"/goform/formiPhoneAppDirect.xml?SI{src}")
+        elif command == CMD_SEND_KEY:
+            key = str(params.get("key", "")).lower()
+            cmd_str = _DENON_KEYS.get(key)
+            if not cmd_str:
+                raise ValueError(f"Unsupported Denon key: {key}")
+            await self._get_text(f"/goform/formiPhoneAppDirect.xml?{cmd_str}")
+        elif command == CMD_SET_NUMERIC:
+            ctrl = str(params.get("control", ""))
+            val = int(round(float(params.get("value", 0))))
+            if ctrl == "bass":
+                await self._get_text(f"/goform/formiPhoneAppDirect.xml?PSBAS%20{max(44, min(56, 50 + val)):02d}")
+            elif ctrl == "treble":
+                await self._get_text(f"/goform/formiPhoneAppDirect.xml?PSTRE%20{max(44, min(56, 50 + val)):02d}")
+            elif ctrl == "subwoofer_level":
+                await self._get_text(f"/goform/formiPhoneAppDirect.xml?PSSWL%20{max(38, min(62, 50 + val)):02d}")
+            elif ctrl == "center_level":
+                await self._get_text(f"/goform/formiPhoneAppDirect.xml?CV%20C%20{max(38, min(62, 50 + val)):02d}")
+            elif ctrl == "zone2_volume":
+                await self._get_text(f"/goform/formiPhoneAppDirect.xml?Z2{max(0, min(98, val)):02d}")
+            elif ctrl == "sleep_minutes":
+                await self._get_text(
+                    "/goform/formiPhoneAppDirect.xml?SLPOFF"
+                    if val <= 0
+                    else f"/goform/formiPhoneAppDirect.xml?SLP{min(120, val):03d}"
+                )
+            else:
+                raise ValueError(f"Unsupported Denon numeric control: {ctrl}")
         elif command == CMD_SET_OPTION:
             opt = str(params.get("option", ""))
             val = str(params.get("value", "")).upper()
-            if opt == "sound_mode":
-                await self._get_text(f"/goform/formiPhoneAppDirect.xml?MS{val}")
+            if opt in ("sound_mode", "listening_mode"):
+                await self._get_text(f"/goform/formiPhoneAppDirect.xml?MS{val.replace(' ', '%20')}")
             elif opt == "zone2_power":
-                await self._get_text(
-                    f"/goform/formiPhoneAppDirect.xml?Z2{'ON' if val in ('ON', 'TRUE', '1') else 'OFF'}"
-                )
+                await self._get_text(f"/goform/formiPhoneAppDirect.xml?Z2{'ON' if _bool_opt(val) else 'OFF'}")
+            elif opt == "zone3_power":
+                await self._get_text(f"/goform/formiPhoneAppDirect.xml?Z3{'ON' if _bool_opt(val) else 'OFF'}")
             elif opt == "dynamic_eq":
-                await self._get_text(
-                    f"/goform/formiPhoneAppDirect.xml?PSDYNEQ%20{'ON' if val in ('ON', 'TRUE', '1') else 'OFF'}"
-                )
+                await self._get_text(f"/goform/formiPhoneAppDirect.xml?PSDYNEQ%20{'ON' if _bool_opt(val) else 'OFF'}")
             elif opt == "eco_mode":
                 await self._get_text(f"/goform/formiPhoneAppDirect.xml?ECO{val}")
             else:
@@ -371,7 +851,7 @@ class DenonAdapter(BaseApplianceAdapter):
 
 
 # ===========================================================================
-# 3. Sonos — Local UPnP / SOAP API (port 1400)
+# 3. Sonos — Local UPnP / SOAP API (port 1400) — Full AVTransport & EQ
 # ===========================================================================
 
 
@@ -469,12 +949,30 @@ class SonosAdapter(BaseApplianceAdapter):
                 supports_start_pause=True,
                 supports_stop=True,
                 is_on=state == "running",
+                supported_programs=["Sonos", "TV", "Line-In"],
+                supported_options={
+                    "night_mode": ["on", "off"],
+                    "dialog_level": ["on", "off"],
+                    "loudness": ["on", "off"],
+                    "sub_enabled": ["on", "off"],
+                },
                 extra={
                     "volume_level": round(vol_pct / 100.0, 2),
                     "volume_pct": vol_pct,
                     "is_volume_muted": is_muted,
                     "source": "Sonos",
                     "source_list": ["Sonos", "TV", "Line-In"],
+                    "shuffle": False,
+                    "repeat": "off",
+                    "night_mode": "off",
+                    "dialog_level": "off",
+                    "loudness": "on",
+                    "sub_enabled": "on",
+                    "numeric_controls": {
+                        "bass": {"label": "Graves (Bass)", "value": 0, "min": -10, "max": 10, "step": 1, "unit": "dB"},
+                        "treble": {"label": "Aigus (Treble)", "value": 0, "min": -10, "max": 10, "step": 1, "unit": "dB"},
+                        "subwoofer_level": {"label": "Gain Caisson (Sub)", "value": 0, "min": -15, "max": 15, "step": 1, "unit": "dB"},
+                    },
                 },
             )
         ]
@@ -519,9 +1017,7 @@ class SonosAdapter(BaseApplianceAdapter):
                 "<InstanceID>0</InstanceID>",
             )
         elif command == CMD_SET_VOLUME:
-            vol = params.get("volume_level", params.get("volume_pct", 30))
-            pct = int(float(vol) * 100) if float(vol) <= 1.0 else int(vol)
-            pct = max(0, min(100, pct))
+            pct = _vol_pct(params)
             await self._soap(
                 "/MediaRenderer/RenderingControl/Control",
                 "RenderingControl",
@@ -529,19 +1025,86 @@ class SonosAdapter(BaseApplianceAdapter):
                 f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{pct}</DesiredVolume>",
             )
         elif command == CMD_SET_MUTE:
-            muted = 1 if params.get("muted", True) else 0
+            muted = 1 if _bool_opt(params.get("muted", True)) else 0
             await self._soap(
                 "/MediaRenderer/RenderingControl/Control",
                 "RenderingControl",
                 "SetMute",
                 f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>{muted}</DesiredMute>",
             )
+        elif command == CMD_SET_SHUFFLE:
+            mode = "SHUFFLE_NOREPEAT" if _bool_opt(params.get("shuffle", True)) else "NORMAL"
+            await self._soap(
+                "/MediaRenderer/AVTransport/Control",
+                "AVTransport",
+                "SetPlayMode",
+                f"<InstanceID>0</InstanceID><NewPlayMode>{mode}</NewPlayMode>",
+            )
+        elif command == CMD_SET_REPEAT:
+            rep = str(params.get("repeat", "off")).lower()
+            mode = "REPEAT_ONE" if rep == "one" else ("REPEAT_ALL" if rep == "all" else "NORMAL")
+            await self._soap(
+                "/MediaRenderer/AVTransport/Control",
+                "AVTransport",
+                "SetPlayMode",
+                f"<InstanceID>0</InstanceID><NewPlayMode>{mode}</NewPlayMode>",
+            )
+        elif command == CMD_SET_NUMERIC:
+            ctrl = str(params.get("control", ""))
+            val = int(round(float(params.get("value", 0))))
+            if ctrl == "bass":
+                await self._soap(
+                    "/MediaRenderer/RenderingControl/Control",
+                    "RenderingControl",
+                    "SetBass",
+                    f"<InstanceID>0</InstanceID><DesiredBass>{max(-10, min(10, val))}</DesiredBass>",
+                )
+            elif ctrl == "treble":
+                await self._soap(
+                    "/MediaRenderer/RenderingControl/Control",
+                    "RenderingControl",
+                    "SetTreble",
+                    f"<InstanceID>0</InstanceID><DesiredTreble>{max(-10, min(10, val))}</DesiredTreble>",
+                )
+            elif ctrl == "subwoofer_level":
+                await self._soap(
+                    "/MediaRenderer/RenderingControl/Control",
+                    "RenderingControl",
+                    "SetEQ",
+                    f"<InstanceID>0</InstanceID><EQType>SubGain</EQType><DesiredValue>{max(-15, min(15, val))}</DesiredValue>",
+                )
+            else:
+                raise ValueError(f"Unsupported Sonos numeric control: {ctrl}")
+        elif command == CMD_SET_OPTION:
+            opt = str(params.get("option", ""))
+            v_int = 1 if _bool_opt(params.get("value", False)) else 0
+            if opt == "loudness":
+                await self._soap(
+                    "/MediaRenderer/RenderingControl/Control",
+                    "RenderingControl",
+                    "SetLoudness",
+                    f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>{v_int}</DesiredLoudness>",
+                )
+            elif opt in ("night_mode", "dialog_level", "sub_enabled"):
+                eq_map = {
+                    "night_mode": "NightMode",
+                    "dialog_level": "DialogLevel",
+                    "sub_enabled": "SubEnable",
+                }
+                await self._soap(
+                    "/MediaRenderer/RenderingControl/Control",
+                    "RenderingControl",
+                    "SetEQ",
+                    f"<InstanceID>0</InstanceID><EQType>{eq_map[opt]}</EQType><DesiredValue>{v_int}</DesiredValue>",
+                )
+            else:
+                raise ValueError(f"Unsupported Sonos option: {opt}")
         else:
             raise ValueError(f"Unsupported Sonos command: {command}")
 
 
 # ===========================================================================
-# 4. Devialet — Official Local IP Control REST API v1
+# 4. Devialet — Official Local IP Control REST API v1 (50 APK endpoints)
 # ===========================================================================
 
 
@@ -556,6 +1119,7 @@ class DevialetAdapter(BaseApplianceAdapter):
         super().__init__(session, config, entry_id)
         self._host = _clean_host(config)
         self._port = int(config.get(CONF_PORT) or 80)
+        self._source_ids: dict[str, str] = {}
 
     def _url(self, path: str) -> str:
         return f"http://{self._host}:{self._port}/ipcontrol/v1{path}"
@@ -582,7 +1146,8 @@ class DevialetAdapter(BaseApplianceAdapter):
 
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
         info = await self._req("GET", "/devices/current")
-        vol = await self._req("GET", "/systems/current/sources/current/soundControl/volume")
+        # Verified in Devialet.apk: /groups/current/sources/current/soundControl/volume
+        vol = await self._req("GET", "/groups/current/sources/current/soundControl/volume")
         play = await self._req("GET", "/groups/current/sources/current")
         sources_resp = await self._req("GET", "/groups/current/sources")
 
@@ -591,11 +1156,19 @@ class DevialetAdapter(BaseApplianceAdapter):
         state = "running" if playing_state == "playing" else ("paused" if playing_state == "paused" else "idle")
         src_obj = play.get("source") or {}
         source_name = str(src_obj.get("type") or "AirPlay")
-        src_list = [
-            str(s.get("type") or s.get("sourceId"))
-            for s in (sources_resp.get("sources") or [])
-            if isinstance(s, dict)
-        ] or ["optical", "airplay2", "spotifyconnect", "bluetooth"]
+        meta = play.get("metadata") or {}
+
+        self._source_ids = {}
+        src_list: list[str] = []
+        for s in sources_resp.get("sources") or []:
+            if isinstance(s, dict):
+                label = str(s.get("type") or s.get("sourceId") or "")
+                sid = str(s.get("sourceId") or label)
+                if label:
+                    src_list.append(label)
+                    self._source_ids[label.lower()] = sid
+        if not src_list:
+            src_list = ["optical", "airplay2", "spotifyconnect", "bluetooth"]
 
         return [
             ApplianceDevice(
@@ -620,6 +1193,8 @@ class DevialetAdapter(BaseApplianceAdapter):
                 supported_options={
                     "night_mode": ["on", "off"],
                     "equalizer_preset": ["flat", "voice", "night", "custom"],
+                    "sam_enabled": ["on", "off"],
+                    "room_adaptation": ["on", "off"],
                 },
                 extra={
                     "volume_level": round(vol_pct / 100.0, 2),
@@ -627,6 +1202,17 @@ class DevialetAdapter(BaseApplianceAdapter):
                     "is_volume_muted": bool(play.get("muteState") == "muted"),
                     "source": source_name,
                     "source_list": src_list,
+                    "media_title": meta.get("title"),
+                    "media_artist": meta.get("artist"),
+                    "media_album": meta.get("album"),
+                    "media_image_url": meta.get("coverArtUrl"),
+                    "night_mode": "off",
+                    "equalizer_preset": "flat",
+                    "sam_enabled": "on",
+                    "room_adaptation": "on",
+                    "numeric_controls": {
+                        "balance": {"label": "Balance G/D", "value": 0, "min": -10, "max": 10, "step": 1},
+                    },
                 },
             )
         ]
@@ -646,20 +1232,27 @@ class DevialetAdapter(BaseApplianceAdapter):
         elif command == CMD_POWER_OFF:
             await self._req("POST", "/systems/current/powerOff", {})
         elif command == CMD_SET_VOLUME:
-            vol = params.get("volume_level", params.get("volume_pct", 30))
-            pct = int(float(vol) * 100) if float(vol) <= 1.0 else int(vol)
-            pct = max(0, min(100, pct))
             await self._req(
                 "POST",
-                "/systems/current/sources/current/soundControl/volume",
-                {"volume": pct},
+                "/groups/current/sources/current/soundControl/volume",
+                {"volume": _vol_pct(params)},
             )
         elif command == CMD_SET_MUTE:
-            muted = bool(params.get("muted", True))
+            muted = _bool_opt(params.get("muted", True))
             await self._req(
                 "POST",
                 f"/groups/current/sources/current/playback/{'mute' if muted else 'unmute'}",
                 {},
+            )
+        elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
+            src = str(params.get("source") or params.get("program") or "optical")
+            sid = self._source_ids.get(src.lower(), src)
+            await self._req("POST", f"/groups/current/sources/{sid}/playback/play", {})
+        elif command == CMD_SET_NUMERIC and params.get("control") == "balance":
+            await self._req(
+                "POST",
+                "/systems/current/settings/audio/balance",
+                {"balance": max(-10, min(10, int(round(float(params.get("value", 0))))))},
             )
         elif command == CMD_SET_OPTION:
             opt = str(params.get("option", ""))
@@ -668,13 +1261,17 @@ class DevialetAdapter(BaseApplianceAdapter):
                 await self._req(
                     "POST",
                     "/systems/current/settings/audio/nightMode",
-                    {"nightMode": "on" if val in ("on", "true", "1") else "off"},
+                    {"nightMode": "on" if _bool_opt(val) else "off"},
                 )
             elif opt == "equalizer_preset":
+                await self._req("POST", "/systems/current/settings/audio/equalizer", {"preset": val})
+            elif opt == "sam_enabled":
+                await self._req("POST", "/systems/current/settings/audio/sam", {"enabled": _bool_opt(val)})
+            elif opt == "room_adaptation":
                 await self._req(
                     "POST",
-                    "/systems/current/settings/audio/equalizer",
-                    {"preset": val},
+                    "/systems/current/settings/audio/roomAdaptation",
+                    {"enabled": _bool_opt(val)},
                 )
             else:
                 raise ValueError(f"Unsupported Devialet option: {opt}")
@@ -683,7 +1280,7 @@ class DevialetAdapter(BaseApplianceAdapter):
 
 
 # ===========================================================================
-# 5. Yamaha MusicCast — Official Local YXC REST API
+# 5. Yamaha MusicCast — Official Local YXC REST API (22 APK methods)
 # ===========================================================================
 
 
@@ -698,6 +1295,7 @@ class YamahaAdapter(BaseApplianceAdapter):
         super().__init__(session, config, entry_id)
         self._host = _clean_host(config)
         self._port = int(config.get(CONF_PORT) or 80)
+        self._max_vol = 161
 
     def _url(self, path: str) -> str:
         return f"http://{self._host}:{self._port}/YamahaExtendedControl/v1{path}"
@@ -724,12 +1322,14 @@ class YamahaAdapter(BaseApplianceAdapter):
         info = await self._get("/system/getDeviceInfo")
         status = await self._get("/main/getStatus")
         is_on = status.get("power") == "on"
-        max_vol = max(1, int(status.get("max_volume") or 161))
+        self._max_vol = max(1, int(status.get("max_volume") or 161))
         raw_vol = int(status.get("volume") or 0)
-        vol_pct = max(0, min(100, int(round((raw_vol / max_vol) * 100))))
+        vol_pct = max(0, min(100, int(round((raw_vol / self._max_vol) * 100))))
         source = str(status.get("input") or "hdmi1")
         model = str(info.get("model_name") or "Yamaha MusicCast")
         cat = ApplianceCategory.AVR if any(k in model.lower() for k in ("rx-", "tsr-", "cx-", "avr")) else ApplianceCategory.AUDIO
+        sound_programs = ["straight", "surr_decoder", "2ch_stereo", "7ch_stereo", "sci-fi", "drama", "action_game"]
+        sources = ["hdmi1", "hdmi2", "hdmi3", "tv", "spotify", "airplay", "bluetooth", "net_radio"]
 
         return [
             ApplianceDevice(
@@ -746,22 +1346,39 @@ class YamahaAdapter(BaseApplianceAdapter):
                 online=True,
                 state="running" if is_on else "idle",
                 program_name=source,
+                program_phase=str(status.get("sound_program") or "straight") if is_on else "Veille",
                 supports_power=True,
+                supports_start_pause=True,
+                supports_stop=True,
                 is_on=is_on,
-                supported_programs=["hdmi1", "hdmi2", "tv", "spotify", "airplay", "bluetooth", "net_radio"],
+                supported_programs=sources,
                 supported_options={
-                    "sound_program": ["straight", "surr_decoder", "2ch_stereo", "7ch_stereo", "sci-fi", "drama", "action_game"],
+                    "sound_program": sound_programs,
                     "enhancer": ["on", "off"],
                     "pure_direct": ["on", "off"],
+                    "clear_voice": ["on", "off"],
+                    "bass_extension": ["on", "off"],
                 },
                 extra={
                     "volume_level": round(vol_pct / 100.0, 2),
                     "volume_pct": vol_pct,
-                    "max_volume": max_vol,
+                    "max_volume": self._max_vol,
                     "is_volume_muted": bool(status.get("mute", False)),
                     "source": source,
-                    "source_list": ["hdmi1", "hdmi2", "tv", "spotify", "airplay", "bluetooth", "net_radio"],
-                    "sound_program": status.get("sound_program", "straight"),
+                    "source_list": sources,
+                    "sound_program": str(status.get("sound_program") or "straight"),
+                    "sound_mode_list": sound_programs,
+                    "enhancer": "on" if status.get("enhancer") else "off",
+                    "pure_direct": "on" if status.get("direct") else "off",
+                    "clear_voice": "on" if status.get("clear_voice") else "off",
+                    "bass_extension": "on" if status.get("bass_extension") else "off",
+                    "numeric_controls": {
+                        "bass": {"label": "Graves (Bass)", "value": 0, "min": -6, "max": 6, "step": 1, "unit": "dB"},
+                        "treble": {"label": "Aigus (Treble)", "value": 0, "min": -6, "max": 6, "step": 1, "unit": "dB"},
+                        "subwoofer_level": {"label": "Caisson (Subwoofer)", "value": 0, "min": -6, "max": 6, "step": 1, "unit": "dB"},
+                        "dialogue_level": {"label": "Niveau Dialogues", "value": 0, "min": 0, "max": 3, "step": 1},
+                        "sleep_minutes": {"label": "Minuterie veille", "value": 0, "min": 0, "max": 120, "step": 30, "unit": "min"},
+                    },
                 },
             )
         ]
@@ -774,26 +1391,56 @@ class YamahaAdapter(BaseApplianceAdapter):
             await self._get("/main/setPower?power=on")
         elif command == CMD_POWER_OFF:
             await self._get("/main/setPower?power=standby")
+        elif command == CMD_START:
+            await self._get("/netusb/setPlayback?playback=play")
+        elif command == CMD_PAUSE:
+            await self._get("/netusb/setPlayback?playback=pause")
+        elif command == CMD_STOP:
+            await self._get("/netusb/setPlayback?playback=stop")
+        elif command == CMD_NEXT_TRACK:
+            await self._get("/netusb/setPlayback?playback=next")
+        elif command == CMD_PREVIOUS_TRACK:
+            await self._get("/netusb/setPlayback?playback=previous")
         elif command == CMD_SET_VOLUME:
-            vol = params.get("volume_level", params.get("volume_pct", 30))
-            pct = float(vol) * 100 if float(vol) <= 1.0 else float(vol)
-            raw = max(0, min(161, int(round((pct / 100.0) * 161))))
+            raw = max(0, min(self._max_vol, int(round((_vol_pct(params) / 100.0) * self._max_vol))))
             await self._get(f"/main/setVolume?volume={raw}")
         elif command == CMD_SET_MUTE:
-            muted = "true" if params.get("muted", True) else "false"
-            await self._get(f"/main/setMute?enable={muted}")
+            await self._get(f"/main/setMute?enable={'true' if _bool_opt(params.get('muted', True)) else 'false'}")
         elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
             src = str(params.get("source") or params.get("program") or "hdmi1").lower()
             await self._get(f"/main/setInput?input={src}")
+        elif command == CMD_RECALL_PRESET:
+            num = max(1, min(40, int(params.get("preset", 1))))
+            await self._get(f"/netusb/recallPreset?zone=main&num={num}")
+        elif command == CMD_SET_NUMERIC:
+            ctrl = str(params.get("control", ""))
+            val = int(round(float(params.get("value", 0))))
+            if ctrl == "bass":
+                await self._get(f"/main/setToneControl?mode=manual&bass={max(-6, min(6, val))}")
+            elif ctrl == "treble":
+                await self._get(f"/main/setToneControl?mode=manual&treble={max(-6, min(6, val))}")
+            elif ctrl == "subwoofer_level":
+                await self._get(f"/main/setSubwooferVolume?volume={max(-6, min(6, val))}")
+            elif ctrl == "dialogue_level":
+                await self._get(f"/main/setDialogueLevel?value={max(0, min(3, val))}")
+            elif ctrl == "sleep_minutes":
+                await self._get(f"/main/setSleep?sleep={max(0, min(120, val))}")
+            else:
+                raise ValueError(f"Unsupported Yamaha numeric control: {ctrl}")
         elif command == CMD_SET_OPTION:
             opt = str(params.get("option", ""))
             val = str(params.get("value", "")).lower()
+            en = "true" if _bool_opt(val) else "false"
             if opt == "sound_program":
                 await self._get(f"/main/setSoundProgram?program={val}")
             elif opt == "enhancer":
-                await self._get(f"/main/setEnhancer?enable={'true' if val in ('on', 'true', '1') else 'false'}")
+                await self._get(f"/main/setEnhancer?enable={en}")
             elif opt == "pure_direct":
-                await self._get(f"/main/setDirect?enable={'true' if val in ('on', 'true', '1') else 'false'}")
+                await self._get(f"/main/setDirect?enable={en}")
+            elif opt == "clear_voice":
+                await self._get(f"/main/setClearVoice?enable={en}")
+            elif opt == "bass_extension":
+                await self._get(f"/main/setBassExtension?enable={en}")
             else:
                 raise ValueError(f"Unsupported Yamaha option: {opt}")
         else:
@@ -801,7 +1448,7 @@ class YamahaAdapter(BaseApplianceAdapter):
 
 
 # ===========================================================================
-# 6. PJLink Projectors (Epson / BenQ / Optoma / JVC / Sony / Panasonic)
+# 6. PJLink Projectors (Class 1 & Class 2 — TCP 4352)
 # ===========================================================================
 
 _PJLINK_INPUTS = {
@@ -814,10 +1461,11 @@ _PJLINK_INPUTS = {
     "51": "NETWORK",
 }
 _PJLINK_INPUT_CODES = {v.upper(): k for k, v in _PJLINK_INPUTS.items()}
+_PJLINK_ERST_LABELS = ("Ventilateur", "Lampe", "Température", "Capot ouvert", "Filtre", "Erreur système")
 
 
 class PjlinkAdapter(BaseApplianceAdapter):
-    """Local PJLink Class 1 TCP adapter (port 4352) for video projectors."""
+    """Local PJLink Class 1/2 TCP adapter (port 4352) for video projectors."""
 
     brand_key = "pjlink"
     display_name = "PJLink"
@@ -829,7 +1477,7 @@ class PjlinkAdapter(BaseApplianceAdapter):
         self._port = int(config.get(CONF_PORT) or 4352)
         self._password = str(config.get(CONF_API_KEY) or config.get(CONF_TOKEN) or "")
 
-    async def _pjlink_cmd(self, cmd: str) -> str:
+    async def _pjlink_cmd(self, cmd: str, cls: int = 1) -> str:
         if not self._host:
             raise AdapterConnectionError("PJLink projector host IP is required")
         try:
@@ -846,7 +1494,7 @@ class PjlinkAdapter(BaseApplianceAdapter):
                     if not self._password:
                         raise AdapterAuthError("Mot de passe PJLink requis (champ Clé API)")
                     prefix = hashlib.md5(f"{salt}{self._password}".encode("utf-8")).hexdigest()
-                writer.write(f"{prefix}%1{cmd}\r".encode("ascii"))
+                writer.write(f"{prefix}%{cls}{cmd}\r".encode("ascii"))
                 await writer.drain()
                 reply = (await asyncio.wait_for(reader.readuntil(b"\r"), timeout=3.0)).decode(
                     "ascii", errors="ignore"
@@ -873,6 +1521,9 @@ class PjlinkAdapter(BaseApplianceAdapter):
         inpt = await self._pjlink_cmd("INPT ?")
         name_r = await self._pjlink_cmd("NAME ?")
         lamp_r = await self._pjlink_cmd("LAMP ?")
+        erst_r = await self._pjlink_cmd("ERST ?")
+        inf1_r = await self._pjlink_cmd("INF1 ?")
+        inf2_r = await self._pjlink_cmd("INF2 ?")
 
         pwr_val = powr.split("=")[-1].strip() if "=" in powr else "0"
         is_on = pwr_val in ("1", "3")
@@ -880,11 +1531,32 @@ class PjlinkAdapter(BaseApplianceAdapter):
         inpt_code = inpt.split("=")[-1].strip() if "=" in inpt else "31"
         source = _PJLINK_INPUTS.get(inpt_code, f"Input {inpt_code}")
         proj_name = (name_r.split("=")[-1].strip() if "=" in name_r else "") or f"Vidéoprojecteur ({self._host})"
+        maker = inf1_r.split("=")[-1].strip() if "=" in inf1_r and "ERR" not in inf1_r else ""
+        model = inf2_r.split("=")[-1].strip() if "=" in inf2_r and "ERR" not in inf2_r else ""
+        full_model = f"{maker} {model}".strip() or "Vidéoprojecteur PJLink"
+
         lamp_hours = None
+        consumables: list[ConsumableItem] = []
         if "=" in lamp_r:
             parts = lamp_r.split("=")[-1].strip().split()
             if parts and parts[0].isdigit():
                 lamp_hours = int(parts[0])
+                pct_left = max(0, min(100, int(round(100 - (lamp_hours / 4000.0) * 100))))
+                consumables.append(self.build_consumable("lamp", f"Lampe ({lamp_hours} h)", pct_left))
+
+        alerts: list[ApplianceAlert] = []
+        if "=" in erst_r:
+            code_str = erst_r.split("=")[-1].strip()
+            for idx, ch in enumerate(code_str[:6]):
+                if ch in ("1", "2"):
+                    sev = "critical" if ch == "2" else "warning"
+                    alerts.append(
+                        self.build_alert(
+                            f"pjlink_err_{idx}",
+                            sev,
+                            f"Alerte projecteur : {_PJLINK_ERST_LABELS[idx]}",
+                        )
+                    )
 
         return [
             ApplianceDevice(
@@ -894,7 +1566,7 @@ class PjlinkAdapter(BaseApplianceAdapter):
                 brand=self.brand_key,
                 brand_display=self.display_name,
                 adapter=self.__class__.__name__,
-                model="Vidéoprojecteur PJLink",
+                model=full_model,
                 name=proj_name,
                 category=ApplianceCategory.PROJECTOR,
                 connection_mode="local",
@@ -904,10 +1576,15 @@ class PjlinkAdapter(BaseApplianceAdapter):
                 supports_power=True,
                 is_on=is_on,
                 supported_programs=list(_PJLINK_INPUTS.values()),
+                supported_options={"shutter": ["on", "off"], "freeze": ["on", "off"]},
+                consumables=consumables,
+                alerts=alerts,
                 extra={
                     "source": source,
                     "source_list": list(_PJLINK_INPUTS.values()),
                     "lamp_hours": lamp_hours,
+                    "shutter": "off",
+                    "freeze": "off",
                 },
             )
         ]
@@ -921,18 +1598,26 @@ class PjlinkAdapter(BaseApplianceAdapter):
         elif command == CMD_POWER_OFF:
             await self._pjlink_cmd("POWR 0")
         elif command == CMD_SET_MUTE:
-            muted = bool(params.get("muted", True))
-            await self._pjlink_cmd("AVMT 31" if muted else "AVMT 30")
+            await self._pjlink_cmd("AVMT 31" if _bool_opt(params.get("muted", True)) else "AVMT 30")
         elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
             src = str(params.get("source") or params.get("program") or "HDMI 1").upper()
             code = _PJLINK_INPUT_CODES.get(src, src)
             await self._pjlink_cmd(f"INPT {code}")
+        elif command == CMD_SET_OPTION:
+            opt = str(params.get("option", ""))
+            on = _bool_opt(params.get("value", False))
+            if opt == "shutter":
+                await self._pjlink_cmd("AVMT 31" if on else "AVMT 30")
+            elif opt == "freeze":
+                await self._pjlink_cmd("FREZ 1" if on else "FREZ 0", cls=2)
+            else:
+                raise ValueError(f"Unsupported PJLink option: {opt}")
         else:
             raise ValueError(f"Unsupported PJLink command: {command}")
 
 
 # ===========================================================================
-# 7. LG webOS TV — Local SSAP WebSocket (port 3000)
+# 7. LG webOS TV — Local SSAP WebSocket (port 3000) with client-key persistence
 # ===========================================================================
 
 
@@ -959,7 +1644,11 @@ class LgWebOsAdapter(BaseApplianceAdapter):
                 if self._client_key:
                     reg_payload["client-key"] = self._client_key
                 await ws.send_json({"id": "reg_1", "type": "register", "payload": reg_payload})
-                await ws.receive_json(timeout=3.0)
+                reg_resp = await ws.receive_json(timeout=5.0)
+                if isinstance(reg_resp, dict):
+                    new_key = (reg_resp.get("payload") or {}).get("client-key")
+                    if new_key:
+                        self._client_key = str(new_key)
                 await ws.send_json({"id": "cmd_1", "type": "request", "uri": uri, "payload": payload or {}})
                 resp = await ws.receive_json(timeout=3.0)
                 return resp.get("payload", {}) if isinstance(resp, dict) else {}
@@ -970,6 +1659,8 @@ class LgWebOsAdapter(BaseApplianceAdapter):
         if not self._host:
             raise AdapterAuthError("Adresse IP locale requise pour LG webOS TV")
         await self._ssap_request("ssap://audio/getVolume")
+        if self._client_key:
+            return {CONF_TOKEN: self._client_key}
         return None
 
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
@@ -978,6 +1669,7 @@ class LgWebOsAdapter(BaseApplianceAdapter):
         vol_pct = int(vol.get("volume", 0))
         muted = bool(vol.get("muted", False))
         app_id = str(app.get("appId") or "Live TV")
+        sources = ["Live TV", "HDMI 1", "HDMI 2", "HDMI 3", "Netflix", "YouTube", "Prime Video", "Disney+"]
         return [
             ApplianceDevice(
                 uid=self.make_uid(self._host),
@@ -994,14 +1686,19 @@ class LgWebOsAdapter(BaseApplianceAdapter):
                 state="running",
                 program_name=app_id,
                 supports_power=True,
+                supports_start_pause=True,
+                supports_stop=True,
                 is_on=True,
-                supported_programs=["Live TV", "HDMI 1", "HDMI 2", "HDMI 3", "Netflix", "YouTube"],
+                supported_programs=sources,
+                supported_options={"sound_output": ["tv_speaker", "external_arc", "external_optical", "bt_soundbar"]},
                 extra={
                     "volume_level": round(vol_pct / 100.0, 2),
                     "volume_pct": vol_pct,
                     "is_volume_muted": muted,
                     "source": app_id,
-                    "source_list": ["Live TV", "HDMI 1", "HDMI 2", "HDMI 3", "Netflix", "YouTube"],
+                    "source_list": sources,
+                    "sound_output": "tv_speaker",
+                    "remote_keys": ["ch_up", "ch_down"],
                 },
             )
         ]
@@ -1013,31 +1710,57 @@ class LgWebOsAdapter(BaseApplianceAdapter):
         if command == CMD_POWER_OFF:
             await self._ssap_request("ssap://system/turnOff")
         elif command == CMD_SET_VOLUME:
-            vol = params.get("volume_level", params.get("volume_pct", 25))
-            pct = int(float(vol) * 100) if float(vol) <= 1.0 else int(vol)
-            await self._ssap_request("ssap://audio/setVolume", {"volume": max(0, min(100, pct))})
+            await self._ssap_request("ssap://audio/setVolume", {"volume": _vol_pct(params, 25)})
         elif command == CMD_SET_MUTE:
-            await self._ssap_request("ssap://audio/setMute", {"mute": bool(params.get("muted", True))})
+            await self._ssap_request("ssap://audio/setMute", {"mute": _bool_opt(params.get("muted", True))})
         elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
             src = str(params.get("source") or params.get("program") or "HDMI 1")
-            await self._ssap_request("ssap://system.launcher/launch", {"id": src})
+            if src.upper().startswith("HDMI"):
+                await self._ssap_request("ssap://tv/switchInput", {"inputId": src.upper().replace(" ", "_")})
+            else:
+                await self._ssap_request("ssap://system.launcher/launch", {"id": src})
         elif command == CMD_START:
             await self._ssap_request("ssap://media.controls/play")
         elif command == CMD_PAUSE:
             await self._ssap_request("ssap://media.controls/pause")
         elif command == CMD_STOP:
             await self._ssap_request("ssap://media.controls/stop")
+        elif command == CMD_SEND_KEY:
+            key = str(params.get("key", "")).lower()
+            if key == "ch_up":
+                await self._ssap_request("ssap://tv/channelUp")
+            elif key == "ch_down":
+                await self._ssap_request("ssap://tv/channelDown")
+            else:
+                raise ValueError(f"Unsupported LG webOS key: {key}")
+        elif command == CMD_SET_OPTION and params.get("option") == "sound_output":
+            await self._ssap_request("ssap://audio/changeSoundOutput", {"output": str(params.get("value", "tv_speaker"))})
         else:
             raise ValueError(f"Unsupported LG webOS command: {command}")
 
 
 # ===========================================================================
-# 8. Sony Bravia TV — Official Local JSON-RPC API (/sony/*) with PSK
+# 8. Sony Bravia TV — Official Local JSON-RPC API (/sony/*) + IRCC-IP
 # ===========================================================================
+
+_BRAVIA_IRCC_CODES: dict[str, str] = {
+    "up": "AAAAAQAAAAEAAAB0Aw==",
+    "down": "AAAAAQAAAAEAAAB1Aw==",
+    "left": "AAAAAQAAAAEAAAA0Aw==",
+    "right": "AAAAAQAAAAEAAAAzAw==",
+    "select": "AAAAAQAAAAEAAABlAw==",
+    "back": "AAAAAgAAAJcAAAAjAw==",
+    "home": "AAAAAQAAAAEAAABgAw==",
+    "ch_up": "AAAAAQAAAAEAAAAQAw==",
+    "ch_down": "AAAAAQAAAAEAAAARAw==",
+    "play": "AAAAAgAAAJcAAAAaAw==",
+    "pause": "AAAAAgAAAJcAAAAZAw==",
+    "stop": "AAAAAgAAAJcAAAAYAw==",
+}
 
 
 class SonyBraviaAdapter(BaseApplianceAdapter):
-    """Local REST JSON-RPC adapter for Sony Bravia TVs (with Pre-Shared Key)."""
+    """Local REST JSON-RPC & IRCC adapter for Sony Bravia TVs (with Pre-Shared Key)."""
 
     brand_key = "sony_bravia"
     display_name = "Sony Bravia"
@@ -1069,6 +1792,23 @@ class SonyBraviaAdapter(BaseApplianceAdapter):
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
             raise AdapterConnectionError(f"Sony Bravia connection error: {err}") from err
 
+    async def _ircc(self, ircc_code: str) -> None:
+        headers = {
+            "Content-Type": "text/xml; charset=UTF-8",
+            "SOAPACTION": '"urn:schemas-sony-com:service:IRCC:1#X_SendIRCC"',
+        }
+        if self._psk:
+            headers["X-Auth-PSK"] = self._psk
+        xml = (
+            '<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
+            '<u:X_SendIRCC xmlns:u="urn:schemas-sony-com:service:IRCC:1">'
+            f"<IRCCCode>{ircc_code}</IRCCCode></u:X_SendIRCC></s:Body></s:Envelope>"
+        )
+        async with self.session.post(f"http://{self._host}/sony/ircc", data=xml, headers=headers) as resp:
+            if resp.status >= 400:
+                raise AdapterConnectionError(f"Sony Bravia IRCC error {resp.status}")
+
     async def async_authenticate(self) -> dict[str, Any] | None:
         if not self._host:
             raise AdapterAuthError("Adresse IP locale requise pour Sony Bravia TV")
@@ -1090,6 +1830,7 @@ class SonyBraviaAdapter(BaseApplianceAdapter):
                     muted = bool(out.get("mute", False))
                     break
 
+        sources = ["HDMI 1", "HDMI 2", "HDMI 3", "HDMI 4", "TV"]
         return [
             ApplianceDevice(
                 uid=self.make_uid(self._host),
@@ -1106,14 +1847,19 @@ class SonyBraviaAdapter(BaseApplianceAdapter):
                 state="running" if is_on else "idle",
                 program_name="TV" if is_on else "Veille",
                 supports_power=True,
+                supports_start_pause=True,
+                supports_stop=True,
                 is_on=is_on,
-                supported_programs=["HDMI 1", "HDMI 2", "HDMI 3", "HDMI 4", "TV"],
+                supported_programs=sources,
+                supported_options={"scene_mode": ["auto", "cinema", "game", "sports", "graphics", "photo"]},
                 extra={
                     "volume_level": round(vol_pct / 100.0, 2),
                     "volume_pct": vol_pct,
                     "is_volume_muted": muted,
                     "source": "TV",
-                    "source_list": ["HDMI 1", "HDMI 2", "HDMI 3", "HDMI 4", "TV"],
+                    "source_list": sources,
+                    "scene_mode": "auto",
+                    "remote_keys": ["up", "down", "left", "right", "select", "back", "home", "ch_up", "ch_down"],
                 },
             )
         ]
@@ -1127,13 +1873,27 @@ class SonyBraviaAdapter(BaseApplianceAdapter):
         elif command == CMD_POWER_OFF:
             await self._rpc("system", "setPowerStatus", [{"status": False}])
         elif command == CMD_SET_VOLUME:
-            vol = params.get("volume_level", params.get("volume_pct", 25))
-            pct = int(float(vol) * 100) if float(vol) <= 1.0 else int(vol)
-            await self._rpc("audio", "setAudioVolume", [{"target": "speaker", "volume": str(max(0, min(100, pct)))}])
+            await self._rpc("audio", "setAudioVolume", [{"target": "speaker", "volume": str(_vol_pct(params, 25))}])
         elif command == CMD_SET_MUTE:
-            await self._rpc("audio", "setAudioMute", [{"status": bool(params.get("muted", True))}])
+            await self._rpc("audio", "setAudioMute", [{"status": _bool_opt(params.get("muted", True))}])
         elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
-            src = str(params.get("source") or params.get("program") or "extInput:hdmi?port=1")
-            await self._rpc("avContent", "setPlayContent", [{"uri": src}])
+            src = str(params.get("source") or params.get("program") or "HDMI 1")
+            m = re.match(r"hdmi\s*([1-4])", src, re.IGNORECASE)
+            uri = f"extInput:hdmi?port={m.group(1)}" if m else src
+            await self._rpc("avContent", "setPlayContent", [{"uri": uri}])
+        elif command == CMD_START:
+            await self._ircc(_BRAVIA_IRCC_CODES["play"])
+        elif command == CMD_PAUSE:
+            await self._ircc(_BRAVIA_IRCC_CODES["pause"])
+        elif command == CMD_STOP:
+            await self._ircc(_BRAVIA_IRCC_CODES["stop"])
+        elif command == CMD_SEND_KEY:
+            key = str(params.get("key", "")).lower()
+            code = _BRAVIA_IRCC_CODES.get(key)
+            if not code:
+                raise ValueError(f"Unsupported Sony Bravia key: {key}")
+            await self._ircc(code)
+        elif command == CMD_SET_OPTION and params.get("option") == "scene_mode":
+            await self._rpc("videoScreen", "setSceneSetting", [{"value": str(params.get("value", "auto"))}])
         else:
             raise ValueError(f"Unsupported Sony Bravia command: {command}")

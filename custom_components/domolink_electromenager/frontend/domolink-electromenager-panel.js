@@ -45,6 +45,67 @@ const BRAND_COLORS = {
   panasonic_tv: "#1e40af",
   google_cast: "#2563eb",
   spotify: "#1db954",
+  klipsch: "#b45309",
+  bowers_wilkins: "#1f2937",
+  hisense_tv: "#00a0af",
+  tcl_tv: "#dc2626",
+};
+
+const OPTION_LABELS_FR = {
+  listening_mode: "Mode d'écoute",
+  sound_mode: "Mode audio",
+  surround_mode: "Mode Surround",
+  sound_program: "Programme sonore",
+  eq_preset: "Égaliseur (EQ)",
+  audio_output: "Sortie audio",
+  sound_output: "Sortie audio",
+  sound_profile: "Profil sonore",
+  zone2_power: "Alimentation Zone 2",
+  zone3_power: "Alimentation Zone 3",
+  night_mode: "Mode Nuit",
+  dialog_enhance: "Amélioration dialogues",
+  dialogue_mode: "Mode Dialogues",
+  loudness: "Loudness",
+  subwoofer: "Caisson de basses",
+  sam: "SAM (Devialet)",
+  room_adaptation: "Adaptation pièce",
+  av_mute: "Volet / AV Mute",
+  freeze: "Gel d'image",
+  picture_mode: "Mode d'image",
+  scene_mode: "Mode Scène",
+  ambilight: "Ambilight",
+  desk_mode: "Mode Bureau",
+  wall_mode: "Mode Mur",
+  bass_extension: "Extension basses",
+  ambeo_3d: "AMBEO 3D",
+  spin_speed: "Essorage",
+  dryness_level: "Degré de séchage",
+  suction: "Aspiration",
+  suction_level: "Puissance d'aspiration",
+  water_level: "Niveau d'eau",
+  cleaning_mode: "Mode de nettoyage",
+  mop_extend: "Extension serpillère",
+};
+
+const REMOTE_KEY_LABELS = {
+  up: "▲",
+  down: "▼",
+  left: "◀",
+  right: "▶",
+  select: "OK",
+  enter: "OK",
+  ok: "OK",
+  back: "↩ Retour",
+  home: "🏠 Accueil",
+  menu: "☰ Menu",
+  setup: "⚙ Réglages",
+  info: "ℹ Info",
+  channel_up: "CH +",
+  channel_down: "CH −",
+  volume_up: "VOL +",
+  volume_down: "VOL −",
+  play_pause: "⏯ Lecture",
+  mute: "🔇 Muet",
 };
 
 const MULTIMEDIA_CATEGORIES = new Set(["tv", "projector", "avr", "audio"]);
@@ -388,6 +449,44 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     const targetUrl = "/config/integrations/dashboard/add?domain=domolink_electromenager";
     window.history.pushState(null, "", targetUrl);
     window.dispatchEvent(new Event("location-changed"));
+  }
+
+  async _installDiscoveredHub(brand, host, port, name) {
+    if (!this._hass) {
+      this._openAddHubFlow();
+      return;
+    }
+    this._installingKey = `${brand}:${host}`;
+    this.render();
+    try {
+      const res = await this._hass.callWS({
+        type: "domolink_electromenager/add_discovered_hub",
+        brand,
+        host,
+        port: Number(port) || 0,
+        name,
+      });
+      if (res?.status === "created") {
+        this._showToast(`✅ ${name} installé avec succès !`, "success");
+        this._scanOpen = false;
+        await this.fetchDashboard(true);
+      } else if (res?.status === "aborted") {
+        this._showToast(`${name} est déjà configuré.`, "info");
+        await this.openNetworkScan();
+      } else {
+        this._showToast(`Finalisez l'authentification pour ${name} dans l'assistant.`, "info");
+        this._scanOpen = false;
+        this.render();
+        const targetUrl = "/config/integrations/integration/domolink_electromenager";
+        window.history.pushState(null, "", targetUrl);
+        window.dispatchEvent(new Event("location-changed"));
+      }
+    } catch (err) {
+      this._showToast(err?.message || `Impossible d'installer ${name}`, "error");
+    } finally {
+      this._installingKey = null;
+      this.render();
+    }
   }
 
   async openNetworkScan() {
@@ -1130,6 +1229,51 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
           font-size: 0.88rem;
           color: #e2e8f0;
         }
+        .mm-now-playing {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          padding: 12px 14px;
+          border-radius: 10px;
+          background: linear-gradient(135deg, rgba(56, 189, 248, 0.12), rgba(99, 102, 241, 0.12));
+          border: 1px solid rgba(56, 189, 248, 0.25);
+        }
+        .mm-vol-row {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          flex-wrap: wrap;
+        }
+        .mm-slider {
+          flex: 1;
+          min-width: 140px;
+          accent-color: #38bdf8;
+          cursor: pointer;
+        }
+        .mm-num-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+          gap: 10px;
+        }
+        .mm-num-item {
+          background: rgba(15, 23, 42, 0.5);
+          border: 1px solid rgba(148, 163, 184, 0.15);
+          border-radius: 10px;
+          padding: 10px 12px;
+        }
+        .mm-num-head {
+          display: flex;
+          justify-content: space-between;
+          font-size: 0.78rem;
+          color: #cbd5e1;
+          margin-bottom: 6px;
+        }
+        .mm-dpad {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+        }
         .control-grid {
           display: grid;
           grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
@@ -1400,12 +1544,27 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     if (battery !== undefined && battery !== null) {
       snippets.push(`🔋 ${battery}%`);
     }
+    if (MULTIMEDIA_CATEGORIES.has(app.category)) {
+      if (app.extra?.is_volume_muted) {
+        snippets.push("🔇 Muet");
+      } else if (app.extra?.volume_pct !== undefined && app.extra?.volume_pct !== null) {
+        snippets.push(`🔊 ${app.extra.volume_pct}%`);
+      }
+      if (app.extra?.audio_format) {
+        snippets.push(`🎵 ${app.extra.audio_format}`);
+      }
+    }
     if (app.power_w) {
       snippets.push(`⚡ ${app.power_w} W`);
     }
 
     let quickBtnHtml = "";
-    if (app.category === "robot_vacuum") {
+    if (MULTIMEDIA_CATEGORIES.has(app.category)) {
+      quickBtnHtml = `
+        ${app.supports_power ? `<button class="btn btn-sm ${app.is_on ? "" : "btn-primary"} quick-cmd" data-uid="${esc(app.uid)}" data-cmd="${app.is_on ? "power_off" : "power_on"}">${app.is_on ? "Éteindre" : "Allumer"}</button>` : ""}
+        ${app.is_on && app.extra?.volume_pct !== undefined ? `<button class="btn btn-sm quick-mute" data-uid="${esc(app.uid)}" data-muted="${app.extra?.is_volume_muted ? "false" : "true"}">${app.extra?.is_volume_muted ? "🔊" : "🔇"}</button>` : ""}
+      `;
+    } else if (app.category === "robot_vacuum") {
       if (ACTIVE_STATES.has(app.state)) {
         quickBtnHtml = `
           <button class="btn btn-sm quick-cmd" data-uid="${esc(app.uid)}" data-cmd="pause">Pause</button>
@@ -1512,7 +1671,14 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
                           </div>
                           ${d.already_configured
                             ? `<span style="font-size:0.75rem;padding:4px 8px;border-radius:999px;background:rgba(52,211,153,0.15);color:#34d399">Déjà configuré</span>`
-                            : `<button class="btn btn-primary btn-scan-configure">Configurer</button>`}
+                            : `<button class="btn btn-primary btn-scan-configure"
+                                  data-brand="${esc(d.brand)}"
+                                  data-host="${esc(d.host)}"
+                                  data-port="${esc(d.port)}"
+                                  data-name="${esc(d.name)}"
+                                  ${this._installingKey === `${d.brand}:${d.host}` ? "disabled" : ""}>
+                                  ${this._installingKey === `${d.brand}:${d.host}` ? "Installation…" : "Installer"}
+                               </button>`}
                         </div>
                       `).join("")}
                     </div>`}
@@ -1568,6 +1734,13 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     const programs = app.supported_programs || [];
     const options = app.supported_options || {};
     const remoteDisabled = app.remote_start_ready === false;
+    const isMultimedia = MULTIMEDIA_CATEGORIES.has(app.category);
+    const extra = app.extra || {};
+    const volPct = extra.volume_pct ?? (extra.volume_level !== undefined && extra.volume_level !== null ? Math.round(Number(extra.volume_level) * 100) : null);
+    const isMuted = Boolean(extra.is_volume_muted);
+    const numericControls = extra.numeric_controls || {};
+    const presets = Array.isArray(extra.presets) ? extra.presets : [];
+    const remoteKeys = Array.isArray(extra.remote_keys) ? extra.remote_keys : [];
 
     return `
       ${remoteDisabled ? `
@@ -1577,17 +1750,59 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         </div>
       ` : ""}
 
+      ${isMultimedia && (extra.media_title || extra.media_artist || extra.audio_format || extra.video_format) ? `
+        <div class="mm-now-playing">
+          <div>
+            <div style="font-weight:700;color:#f8fafc;font-size:0.95rem">🎵 ${esc(extra.media_title || app.program_name || "Lecture en cours")}</div>
+            <div style="font-size:0.8rem;color:#94a3b8">
+              ${[extra.media_artist, extra.media_album].filter(Boolean).map(esc).join(" • ") || "Flux multimédia actif"}
+            </div>
+          </div>
+          <div style="text-align:right;font-size:0.76rem;color:#38bdf8">
+            ${extra.audio_format ? `<div>🔊 ${esc(extra.audio_format)}</div>` : ""}
+            ${extra.video_format ? `<div>📺 ${esc(extra.video_format)}</div>` : ""}
+          </div>
+        </div>
+      ` : ""}
+
+      ${isMultimedia && volPct !== null ? `
+        <div class="panel-box">
+          <h4>Volume &amp; Audio (${isMuted ? "Muet" : `${volPct}%`})</h4>
+          <div class="mm-vol-row">
+            <button class="btn modal-cmd-mute" data-muted="${isMuted ? "false" : "true"}">
+              ${isMuted ? "🔇 Réactiver le son" : "🔊 Couper le son"}
+            </button>
+            <button class="btn modal-cmd" data-cmd="volume_down" title="Baisser">➖</button>
+            <input type="range" id="ctrl-volume" class="mm-slider" min="0" max="100" value="${volPct}" />
+            <span id="ctrl-volume-val" style="min-width:42px;text-align:right;font-weight:600;color:#f8fafc">${volPct}%</span>
+            <button class="btn modal-cmd" data-cmd="volume_up" title="Monter">➕</button>
+          </div>
+        </div>
+      ` : ""}
+
       <div class="panel-box">
-        <h4>Actions principales</h4>
+        <h4>${isMultimedia ? "Alimentation & Lecture" : "Actions principales"}</h4>
         <div class="btn-row">
+          ${app.supports_power ? `
+            <button class="btn ${app.is_on ? "" : "btn-primary"} modal-cmd" data-cmd="${app.is_on ? "power_off" : "power_on"}">
+              ⏻ ${app.is_on ? "Éteindre" : "Allumer"}
+            </button>
+          ` : ""}
+          ${isMultimedia ? `<button class="btn modal-cmd" data-cmd="previous_track" title="Piste précédente">⏮</button>` : ""}
           ${app.supports_start_pause ? `
-            <button class="btn btn-primary modal-cmd" data-cmd="start" ${remoteDisabled ? 'title="Démarrage à distance non armé"' : ""}>▶ Démarrer</button>
+            <button class="btn ${isMultimedia ? "" : "btn-primary"} modal-cmd" data-cmd="start" ${remoteDisabled ? 'title="Démarrage à distance non armé"' : ""}>▶ ${isMultimedia ? "Lecture" : "Démarrer"}</button>
             <button class="btn modal-cmd" data-cmd="pause">⏸ Pause</button>
           ` : ""}
-          ${app.supports_stop ? `<button class="btn btn-danger modal-cmd" data-cmd="stop">⏹ Arrêter</button>` : ""}
-          ${app.supports_power ? `
-            <button class="btn modal-cmd" data-cmd="${app.is_on ? "power_off" : "power_on"}">
-              ⏻ ${app.is_on ? "Éteindre" : "Allumer"}
+          ${app.supports_stop ? `<button class="btn btn-danger modal-cmd" data-cmd="stop">⏹ ${isMultimedia ? "Stop" : "Arrêter"}</button>` : ""}
+          ${isMultimedia ? `<button class="btn modal-cmd" data-cmd="next_track" title="Piste suivante">⏭</button>` : ""}
+          ${isMultimedia && extra.shuffle !== undefined ? `
+            <button class="btn modal-cmd-shuffle" data-shuffle="${extra.shuffle ? "false" : "true"}">
+              🔀 Aléatoire : ${extra.shuffle ? "Actif" : "Inactif"}
+            </button>
+          ` : ""}
+          ${isMultimedia && extra.repeat !== undefined ? `
+            <button class="btn modal-cmd-repeat" data-repeat="${extra.repeat === "all" ? "off" : "all"}">
+              🔁 Répéter : ${esc(extra.repeat)}
             </button>
           ` : ""}
           ${app.child_lock !== null && app.child_lock !== undefined ? `
@@ -1597,6 +1812,53 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
           ` : ""}
         </div>
       </div>
+
+      ${isMultimedia && presets.length > 0 ? `
+        <div class="panel-box">
+          <h4>Favoris &amp; Préselections</h4>
+          <div class="btn-row">
+            ${presets.map((p) => {
+              const id = typeof p === "object" ? (p.id ?? p.index ?? p.name) : p;
+              const label = typeof p === "object" ? (p.name || `Preset ${id}`) : `Preset ${p}`;
+              return `<button class="btn modal-cmd-preset" data-preset="${esc(id)}">⭐ ${esc(label)}</button>`;
+            }).join("")}
+          </div>
+        </div>
+      ` : ""}
+
+      ${isMultimedia && Object.keys(numericControls).length > 0 ? `
+        <div class="panel-box">
+          <h4>Réglages Audio, EQ &amp; Zones</h4>
+          <div class="mm-num-grid">
+            ${Object.entries(numericControls).map(([k, meta]) => `
+              <div class="mm-num-item">
+                <div class="mm-num-head">
+                  <span>${esc(meta.label || k)}</span>
+                  <strong class="mm-num-val" data-num-val="${esc(k)}">${esc(meta.value ?? 0)}${esc(meta.unit ? ` ${meta.unit}` : "")}</strong>
+                </div>
+                <input type="range" class="mm-slider ctrl-numeric"
+                  data-num-key="${esc(k)}"
+                  data-num-unit="${esc(meta.unit || "")}"
+                  min="${esc(meta.min ?? -10)}"
+                  max="${esc(meta.max ?? 10)}"
+                  step="${esc(meta.step ?? 1)}"
+                  value="${esc(meta.value ?? 0)}" />
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      ` : ""}
+
+      ${isMultimedia && remoteKeys.length > 0 ? `
+        <div class="panel-box">
+          <h4>Télécommande &amp; Navigation OSD</h4>
+          <div class="mm-dpad">
+            ${remoteKeys.map((k) => `
+              <button class="btn modal-cmd-key" data-key="${esc(k)}">${esc(REMOTE_KEY_LABELS[k] || k)}</button>
+            `).join("")}
+          </div>
+        </div>
+      ` : ""}
 
       ${app.category === "robot_vacuum" ? `
         <div class="panel-box">
@@ -1611,11 +1873,11 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
       ` : ""}
 
       <div class="panel-box">
-        <h4>Programme &amp; Paramètres</h4>
+        <h4>${isMultimedia ? "Source & Modes" : "Programme & Paramètres"}</h4>
         <div class="control-grid">
           ${programs.length > 0 ? `
             <div class="field">
-              <label>Programme</label>
+              <label>${isMultimedia ? "Source / Entrée" : "Programme"}</label>
               <select id="ctrl-program">
                 ${programs.map((p) => `<option value="${esc(p)}" ${p === app.program_name ? "selected" : ""}>${esc(p)}</option>`).join("")}
               </select>
@@ -1637,23 +1899,24 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
           ` : ""}
 
           ${Object.entries(options).map(([optKey, optVals]) => {
-            const currentVal = optKey === "spin_speed"
+            const rawCurrent = optKey === "spin_speed"
               ? app.spin_speed
               : optKey === "dryness_level"
                 ? app.dryness_level
                 : app.extra?.[optKey];
+            const currentVal = typeof rawCurrent === "boolean" ? (rawCurrent ? "on" : "off") : rawCurrent;
             return `
             <div class="field">
-              <label>${esc(optKey)}</label>
+              <label>${esc(OPTION_LABELS_FR[optKey] || optKey)}</label>
               <select class="ctrl-option" data-opt="${esc(optKey)}">
-                ${(optVals || []).map((v) => `<option value="${esc(v)}" ${String(currentVal ?? "") === String(v) ? "selected" : ""}>${esc(v)}</option>`).join("")}
+                ${(optVals || []).map((v) => `<option value="${esc(v)}" ${String(currentVal ?? "").toLowerCase() === String(v).toLowerCase() ? "selected" : ""}>${esc(v)}</option>`).join("")}
               </select>
             </div>
           `;
           }).join("")}
         </div>
         <div class="btn-row" style="margin-top:12px">
-          ${programs.length > 0 ? `<button class="btn btn-primary" id="btn-apply-program">Appliquer programme</button>` : ""}
+          ${programs.length > 0 ? `<button class="btn btn-primary" id="btn-apply-program">${isMultimedia ? "Changer de source" : "Appliquer programme"}</button>` : ""}
           ${app.min_temp !== null && app.max_temp !== null ? `<button class="btn" id="btn-apply-temp">Régler température</button>` : ""}
           ${app.supports_delay_start ? `<button class="btn" id="btn-apply-delay">Régler départ différé</button>` : ""}
         </div>
@@ -1845,7 +2108,14 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     root.getElementById("btn-rescan")?.addEventListener("click", () => this.openNetworkScan());
     root.getElementById("btn-add-hub")?.addEventListener("click", () => this._openAddHubFlow());
     root.querySelectorAll(".btn-scan-configure").forEach((btn) => {
-      btn.addEventListener("click", () => this._openAddHubFlow());
+      btn.addEventListener("click", () => {
+        this._installDiscoveredHub(
+          btn.dataset.brand,
+          btn.dataset.host,
+          btn.dataset.port,
+          btn.dataset.name
+        );
+      });
     });
     root.getElementById("btn-toggle-maint")?.addEventListener("click", () => {
       this._maintenanceExpanded = !this._maintenanceExpanded;
@@ -1893,6 +2163,14 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         e.stopPropagation();
         const app = byUid.get(btn.dataset.uid);
         this.sendCommand(app, btn.dataset.cmd);
+      });
+    });
+
+    root.querySelectorAll(".quick-mute").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const app = byUid.get(btn.dataset.uid);
+        this.sendCommand(app, "set_mute", { muted: btn.dataset.muted === "true" });
       });
     });
 
@@ -1948,9 +2226,60 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
           this.sendCommand(selectedApp, "set_child_lock", { enabled: btn.dataset.lock === "true" });
         });
       });
+      root.querySelectorAll(".modal-cmd-mute").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.sendCommand(selectedApp, "set_mute", { muted: btn.dataset.muted === "true" });
+        });
+      });
+      root.querySelectorAll(".modal-cmd-shuffle").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.sendCommand(selectedApp, "set_shuffle", { shuffle: btn.dataset.shuffle === "true" });
+        });
+      });
+      root.querySelectorAll(".modal-cmd-repeat").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.sendCommand(selectedApp, "set_repeat", { repeat: btn.dataset.repeat });
+        });
+      });
+      root.querySelectorAll(".modal-cmd-preset").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.sendCommand(selectedApp, "recall_preset", { preset: btn.dataset.preset });
+        });
+      });
+      root.querySelectorAll(".modal-cmd-key").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.sendCommand(selectedApp, "send_key", { key: btn.dataset.key });
+        });
+      });
+      const volSlider = root.getElementById("ctrl-volume");
+      if (volSlider) {
+        volSlider.addEventListener("input", () => {
+          const lbl = root.getElementById("ctrl-volume-val");
+          if (lbl) lbl.textContent = `${volSlider.value}%`;
+        });
+        volSlider.addEventListener("change", () => {
+          this.sendCommand(selectedApp, "set_volume", { volume: Number(volSlider.value) / 100 });
+        });
+      }
+      root.querySelectorAll(".ctrl-numeric").forEach((slider) => {
+        slider.addEventListener("input", () => {
+          const lbl = root.querySelector(`[data-num-val="${slider.dataset.numKey}"]`);
+          if (lbl) lbl.textContent = `${slider.value}${slider.dataset.numUnit ? ` ${slider.dataset.numUnit}` : ""}`;
+        });
+        slider.addEventListener("change", () => {
+          this.sendCommand(selectedApp, "set_numeric", {
+            control: slider.dataset.numKey,
+            value: Number(slider.value),
+          });
+        });
+      });
       root.getElementById("btn-apply-program")?.addEventListener("click", () => {
         const prog = root.getElementById("ctrl-program")?.value;
-        if (prog) this.sendCommand(selectedApp, "set_program", { program: prog });
+        if (prog) {
+          const cmd = MULTIMEDIA_CATEGORIES.has(selectedApp.category) ? "select_source" : "set_program";
+          const payload = cmd === "select_source" ? { source: prog } : { program: prog };
+          this.sendCommand(selectedApp, cmd, payload);
+        }
       });
       root.getElementById("btn-apply-temp")?.addEventListener("click", () => {
         const temp = Number(root.getElementById("ctrl-temp")?.value);

@@ -43,11 +43,15 @@ from .multimedia_extended import (
     WiimAdapter,
 )
 from .multimedia_more import (
+    BowersWilkinsAdapter,
     CambridgeAudioAdapter,
     GoogleCastAdapter,
+    HisenseTvAdapter,
+    KlipschAdapter,
     PanasonicTvAdapter,
     SennheiserAdapter,
     SpotifyConnectAdapter,
+    TclTvAdapter,
 )
 from .narwal import NarwalAdapter
 from .roborock import RoborockAdapter
@@ -98,6 +102,10 @@ ADAPTER_REGISTRY: dict[str, type[BaseApplianceAdapter]] = {
     "panasonic_tv": PanasonicTvAdapter,
     "google_cast": GoogleCastAdapter,
     "spotify": SpotifyConnectAdapter,
+    "klipsch": KlipschAdapter,
+    "bowers_wilkins": BowersWilkinsAdapter,
+    "hisense_tv": HisenseTvAdapter,
+    "tcl_tv": TclTvAdapter,
 }
 
 
@@ -120,6 +128,7 @@ __all__ = [
     "BaseApplianceAdapter",
     "BluosAdapter",
     "BoseAdapter",
+    "BowersWilkinsAdapter",
     "CambridgeAudioAdapter",
     "ConnectLifeAdapter",
     "CookidooAdapter",
@@ -133,12 +142,14 @@ __all__ = [
     "EufyCleanAdapter",
     "FocalNaimAdapter",
     "GoogleCastAdapter",
+    "HisenseTvAdapter",
     "HomeConnectAdapter",
     "HomeIdAdapter",
     "HomeWhizAdapter",
     "HonAdapter",
     "IRobotAdapter",
     "KefAdapter",
+    "KlipschAdapter",
     "KodiAdapter",
     "LgThinqAdapter",
     "LgWebOsAdapter",
@@ -156,6 +167,7 @@ __all__ = [
     "SonosAdapter",
     "SonyBraviaAdapter",
     "SpotifyConnectAdapter",
+    "TclTvAdapter",
     "WhirlpoolAdapter",
     "WiimAdapter",
     "YamahaAdapter",

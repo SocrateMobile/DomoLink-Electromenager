@@ -7,7 +7,7 @@ from homeassistant.const import UnitOfTemperature, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CMD_SET_DELAY_START, CMD_SET_TEMPERATURE, DOMAIN
+from .const import CMD_SET_DELAY_START, CMD_SET_NUMERIC, CMD_SET_TEMPERATURE, DOMAIN
 from .coordinator import DomoLinkElectroCoordinator
 from .entity import DomoLinkElectroEntity
 
@@ -29,6 +29,13 @@ async def async_setup_entry(
             entities.append(DomoLinkTargetTempNumber(coordinator, uid))
         if device.supports_delay_start:
             entities.append(DomoLinkDelayStartNumber(coordinator, uid))
+        numeric_controls = device.extra.get("numeric_controls")
+        if isinstance(numeric_controls, dict):
+            for ctrl_key, meta in numeric_controls.items():
+                if isinstance(meta, dict):
+                    entities.append(
+                        DomoLinkNumericControlNumber(coordinator, uid, str(ctrl_key), meta)
+                    )
 
     async_add_entities(entities)
 
@@ -99,4 +106,47 @@ class DomoLinkDelayStartNumber(DomoLinkElectroEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         await self.coordinator.async_execute_command(
             self._appliance_uid, CMD_SET_DELAY_START, {"seconds": int(value * 60)}
+        )
+
+
+class DomoLinkNumericControlNumber(DomoLinkElectroEntity, NumberEntity):
+    """Number entity for audio/multimedia numeric parameters (bass, treble, sub, zones)."""
+
+    _attr_icon = "mdi:tune-vertical"
+    _attr_mode = NumberMode.SLIDER
+
+    def __init__(
+        self,
+        coordinator: DomoLinkElectroCoordinator,
+        appliance_uid: str,
+        control_key: str,
+        meta: dict[str, object],
+    ) -> None:
+        super().__init__(coordinator, appliance_uid, f"num_{control_key}")
+        self._control_key = control_key
+        self._attr_name = str(meta.get("label") or control_key.replace("_", " ").capitalize())
+        self._attr_native_min_value = float(meta.get("min", -12))
+        self._attr_native_max_value = float(meta.get("max", 12))
+        self._attr_native_step = float(meta.get("step", 1))
+        unit = meta.get("unit")
+        if unit:
+            self._attr_native_unit_of_measurement = str(unit)
+
+    @property
+    def native_value(self) -> float | None:
+        dev = self.appliance
+        if dev is None:
+            return None
+        ctrls = dev.extra.get("numeric_controls")
+        if isinstance(ctrls, dict) and isinstance(ctrls.get(self._control_key), dict):
+            val = ctrls[self._control_key].get("value")
+            if val is not None:
+                return float(val)
+        return None
+
+    async def async_set_native_value(self, value: float) -> None:
+        await self.coordinator.async_execute_command(
+            self._appliance_uid,
+            CMD_SET_NUMERIC,
+            {"control": self._control_key, "value": value},
         )

@@ -33,6 +33,9 @@ MDNS_SERVICE_BRAND_MAP: dict[str, tuple[str, int, str]] = {
     "_sennheiser._tcp.local.": ("sennheiser", 80, "Sennheiser AMBEO"),
     "_googlecast._tcp.local.": ("google_cast", 8008, "Google Cast / Google TV"),
     "_androidtvremote2._tcp.local.": ("google_cast", 8008, "Android TV / Google TV / Shield"),
+    "_sues800device._tcp.local.": ("klipsch", 80, "Klipsch Connect"),
+    "_eva-mesh._tcp.local.": ("bowers_wilkins", 80, "Bowers & Wilkins Formation"),
+    "_bangolufsen._tcp.local.": ("bang_olufsen", 80, "Bang & Olufsen Mozart"),
 }
 
 
@@ -105,6 +108,13 @@ def infer_brand_from_zeroconf(service_type: str, name: str = "", properties: dic
         ("googlecast", "google_cast"),
         ("androidtv", "google_cast"),
         ("chromecast", "google_cast"),
+        ("klipsch", "klipsch"),
+        ("sues800", "klipsch"),
+        ("bowers", "bowers_wilkins"),
+        ("eva-mesh", "bowers_wilkins"),
+        ("hisense", "hisense_tv"),
+        ("vidaa", "hisense_tv"),
+        ("tcl", "tcl_tv"),
     ):
         if token in haystack:
             return brand

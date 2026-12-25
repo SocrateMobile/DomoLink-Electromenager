@@ -459,6 +459,46 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth_url": "https://developer.spotify.com",
         "auth_hint": "Saisissez votre jeton OAuth Spotify Web API pour piloter tous vos appareils Spotify Connect.",
     },
+    "klipsch": {
+        "name": "Klipsch Connect (The Fives / Sevens / Nines / Cinema)",
+        "short": "Klipsch",
+        "color": "#b45309",
+        "auth": "local_only",
+        "supports_local": True,
+        "group": "multimedia",
+        "auth_url": "https://www.klipsch.com",
+        "auth_hint": "Saisissez uniquement l'adresse IP locale de votre enceinte ou barre de son Klipsch (API locale StreamUnlimited).",
+    },
+    "bowers_wilkins": {
+        "name": "Bowers & Wilkins (Formation / Panorama)",
+        "short": "B&W",
+        "color": "#1f2937",
+        "auth": "local_only",
+        "supports_local": True,
+        "group": "multimedia",
+        "auth_url": "https://www.bowerswilkins.com",
+        "auth_hint": "Saisissez uniquement l'adresse IP locale de votre enceinte Bowers & Wilkins Formation / Panorama.",
+    },
+    "hisense_tv": {
+        "name": "Hisense VIDAA TV (RemoteNOW)",
+        "short": "Hisense TV",
+        "color": "#00a0af",
+        "auth": "local_only",
+        "supports_local": True,
+        "group": "multimedia",
+        "auth_url": "https://www.hisense.fr",
+        "auth_hint": "Saisissez uniquement l'adresse IP locale de votre TV Hisense VIDAA.",
+    },
+    "tcl_tv": {
+        "name": "TCL Smart TV (MagiConnect / Roku / Android TV)",
+        "short": "TCL TV",
+        "color": "#dc2626",
+        "auth": "local_only",
+        "supports_local": True,
+        "group": "multimedia",
+        "auth_url": "https://www.tcl.com",
+        "auth_hint": "Saisissez uniquement l'adresse IP locale de votre TV TCL (protocole local ECP / T-Cast).",
+    },
 }
 
 # Standard normalized commands
@@ -482,3 +522,9 @@ CMD_SET_MUTE = "set_mute"
 CMD_SELECT_SOURCE = "select_source"
 CMD_NEXT_TRACK = "next_track"
 CMD_PREVIOUS_TRACK = "previous_track"
+CMD_SET_NUMERIC = "set_numeric"
+CMD_RECALL_PRESET = "recall_preset"
+CMD_SEND_KEY = "send_key"
+CMD_SET_SHUFFLE = "set_shuffle"
+CMD_SET_REPEAT = "set_repeat"
+CMD_SET_ZONE = "set_zone"

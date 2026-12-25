@@ -289,7 +289,7 @@ def test_extended_multimedia_adapters_from_apks() -> None:
     ph_devs = asyncio.run(ph.async_fetch_appliances())
     assert ph_devs[0].category == ApplianceCategory.TV
     assert ph_devs[0].extra["volume_pct"] == 50
-    assert ph_devs[0].extra["ambilight"] is True
+    assert ph_devs[0].extra["ambilight"] == "on"
     asyncio.run(ph.async_execute_command("192.168.1.66", CMD_SET_OPTION, {"option": "ambilight", "value": "off"}))
 
     # 8. Roku ECP

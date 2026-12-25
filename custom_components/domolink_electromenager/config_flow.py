@@ -230,6 +230,9 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
                 CONF_HOST: item.host,
                 CONF_USE_LOCAL: True,
             }
+            # Direct 1-step installation for local_only brands without re-asking for IP
+            if str(BRANDS.get(self._brand, {}).get("auth", "")) == "local_only":
+                return await self.async_step_auth({CONF_HOST: item.host})
             return await self.async_step_auth()
 
         self._discovered = [
@@ -261,6 +264,24 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
             errors={"base": "no_devices_found"},
             description_placeholders={"count": "0"},
         )
+
+    async def async_step_panel_discovery(
+        self, discovery_info: dict[str, Any]
+    ) -> FlowResult:
+        """Handle 1-click installation triggered directly from the sidebar Scan modal."""
+        brand = str(discovery_info.get(CONF_BRAND) or "").strip()
+        norm_host = _normalize_host(discovery_info.get(CONF_HOST))
+        if not brand or brand not in BRANDS:
+            return self.async_abort(reason="not_supported")
+
+        if norm_host and self._is_brand_or_host_configured(brand, norm_host):
+            return self.async_abort(reason="already_configured")
+
+        self._brand = brand
+        self._prefill = {CONF_HOST: norm_host, CONF_USE_LOCAL: True} if norm_host else {}
+        if norm_host and str(BRANDS[brand].get("auth", "")) == "local_only":
+            return await self.async_step_auth({CONF_HOST: norm_host})
+        return await self.async_step_auth()
 
     async def async_step_zeroconf(
         self, discovery_info: Any

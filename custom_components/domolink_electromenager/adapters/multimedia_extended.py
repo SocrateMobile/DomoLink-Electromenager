@@ -1,6 +1,7 @@
 """Extended Multimedia adapters derived from APK protocol analysis:
 WiiM/LinkPlay, BluOS (Bluesound/NAD), KEF Connect, Focal & Naim, Bose,
-Bang & Olufsen, JBL One, Bowers & Wilkins, Philips TV (Ambilight), Roku, Kodi.
+Bang & Olufsen (Mozart + BeoZone), Philips TV (JointSpace v6 + Ambilight),
+Roku (ECP), and Kodi (JSON-RPC v2).
 """
 from __future__ import annotations
 
@@ -18,10 +19,15 @@ from ..const import (
     CMD_POWER_OFF,
     CMD_POWER_ON,
     CMD_PREVIOUS_TRACK,
+    CMD_RECALL_PRESET,
     CMD_SELECT_SOURCE,
+    CMD_SEND_KEY,
     CMD_SET_MUTE,
+    CMD_SET_NUMERIC,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
+    CMD_SET_REPEAT,
+    CMD_SET_SHUFFLE,
     CMD_SET_VOLUME,
     CMD_START,
     CMD_STOP,
@@ -32,18 +38,34 @@ from ..const import (
 )
 from ..models import ApplianceCategory, ApplianceDevice
 from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
-from .multimedia import _clean_host
+from .multimedia import _bool_opt, _clean_host
 
 
 def _pct(params: dict[str, Any], default: int = 30) -> int:
-    vol = params.get("volume_level", params.get("volume_pct", default))
-    pct = int(round(float(vol) * 100)) if float(vol) <= 1.0 else int(vol)
+    vol = params.get("volume_level", params.get("volume_pct", params.get("volume", default)))
+    pct = int(round(float(vol) * 100)) if float(vol) <= 1.0 else int(round(float(vol)))
     return max(0, min(100, pct))
 
 
+def _decode_linkplay_hex(val: Any) -> str | None:
+    if not val or not isinstance(val, str):
+        return None
+    s = val.strip()
+    if len(s) >= 2 and len(s) % 2 == 0 and re.fullmatch(r"[0-9a-fA-F]+", s):
+        try:
+            decoded = bytes.fromhex(s).decode("utf-8", errors="ignore").strip()
+            return decoded or None
+        except ValueError:
+            pass
+    return s or None
+
+
 # ===========================================================================
-# 1. WiiM Home / LinkPlay (WiiM_Home.apk: /httpapi.asp?command=...)
+# 1. WiiM Home / LinkPlay (WiiM_Home.apk: 311 LinkPlay commands)
 # ===========================================================================
+
+_WIIM_EQ_PRESETS = ["Flat", "Acoustic", "Bass Booster", "Classical", "Jazz", "Pop", "Rock", "Vocal", "Electronic", "Hip-Hop"]
+_WIIM_OUTPUTS = {"Line Out": 2, "Optical": 1, "Coaxial": 3}
 
 
 class WiimAdapter(BaseApplianceAdapter):
@@ -90,6 +112,11 @@ class WiimAdapter(BaseApplianceAdapter):
         raw_status = str(st.get("status") or "stop").lower()
         state = "running" if raw_status == "play" else ("paused" if raw_status == "pause" else "idle")
         name = str(info.get("DeviceName") or f"WiiM ({self._host})")
+        sources = ["wifi", "bluetooth", "line-in", "optical", "coaxial", "hdmi"]
+        title = _decode_linkplay_hex(st.get("Title"))
+        artist = _decode_linkplay_hex(st.get("Artist"))
+        album = _decode_linkplay_hex(st.get("Album"))
+
         return [
             ApplianceDevice(
                 uid=self.make_uid(str(info.get("uuid") or self._host)),
@@ -109,14 +136,30 @@ class WiimAdapter(BaseApplianceAdapter):
                 supports_start_pause=True,
                 supports_stop=True,
                 is_on=state == "running",
-                supported_programs=["wifi", "bluetooth", "line-in", "optical", "coaxial", "hdmi"],
-                supported_options={"eq_enabled": ["on", "off"]},
+                supported_programs=sources,
+                supported_options={
+                    "eq_enabled": ["on", "off"],
+                    "eq_preset": list(_WIIM_EQ_PRESETS),
+                    "audio_output": list(_WIIM_OUTPUTS.keys()),
+                },
                 extra={
                     "volume_level": round(vol_pct / 100.0, 2),
                     "volume_pct": vol_pct,
                     "is_volume_muted": muted,
                     "source": str(st.get("mode") or "wifi"),
-                    "source_list": ["wifi", "bluetooth", "line-in", "optical", "coaxial", "hdmi"],
+                    "source_list": sources,
+                    "media_title": title,
+                    "media_artist": artist,
+                    "media_album": album,
+                    "shuffle": str(st.get("loop", "0")) in ("2", "3"),
+                    "repeat": "one" if str(st.get("loop")) == "1" else ("all" if str(st.get("loop")) == "0" else "off"),
+                    "eq_enabled": "on",
+                    "eq_preset": "Flat",
+                    "audio_output": "Line Out",
+                    "presets": [{"id": str(i), "name": f"Preset {i}"} for i in range(1, 13)],
+                    "numeric_controls": {
+                        "sleep_minutes": {"label": "Minuterie veille", "value": 0, "min": 0, "max": 120, "step": 15, "unit": "min"},
+                    },
                 },
             )
         ]
@@ -138,19 +181,40 @@ class WiimAdapter(BaseApplianceAdapter):
         elif command == CMD_SET_VOLUME:
             await self._cmd(f"setPlayerCmd:vol:{_pct(params)}")
         elif command == CMD_SET_MUTE:
-            await self._cmd(f"setPlayerCmd:mute:{1 if params.get('muted', True) else 0}")
+            await self._cmd(f"setPlayerCmd:mute:{1 if _bool_opt(params.get('muted', True)) else 0}")
         elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
             src = str(params.get("source") or params.get("program") or "wifi")
             await self._cmd(f"setPlayerCmd:switchmode:{src}")
-        elif command == CMD_SET_OPTION and params.get("option") == "eq_enabled":
-            en = 1 if str(params.get("value", "")).lower() in ("on", "true", "1") else 0
-            await self._cmd(f"EQSetStat:{en}")
+        elif command == CMD_RECALL_PRESET:
+            num = max(1, min(12, int(params.get("preset", 1))))
+            await self._cmd(f"MCUKeyShortClick:{num}")
+        elif command == CMD_SET_SHUFFLE:
+            await self._cmd(f"setPlayerCmd:loopmode:{2 if _bool_opt(params.get('shuffle', True)) else 4}")
+        elif command == CMD_SET_REPEAT:
+            rep = str(params.get("repeat", "off")).lower()
+            lm = 1 if rep == "one" else (0 if rep == "all" else 4)
+            await self._cmd(f"setPlayerCmd:loopmode:{lm}")
+        elif command == CMD_SET_NUMERIC and params.get("control") == "sleep_minutes":
+            mins = max(0, int(round(float(params.get("value", 0)))))
+            await self._cmd(f"setShutdown:{mins * 60 if mins > 0 else -1}")
+        elif command == CMD_SET_OPTION:
+            opt = str(params.get("option", ""))
+            val = str(params.get("value", ""))
+            if opt == "eq_enabled":
+                await self._cmd(f"EQSetStat:{1 if _bool_opt(val) else 0}")
+            elif opt == "eq_preset":
+                await self._cmd(f"EQLoad:{quote(val, safe='')}")
+            elif opt == "audio_output":
+                code = _WIIM_OUTPUTS.get(val, 2)
+                await self._cmd(f"setAudioOutputHardwareMode:{code}")
+            else:
+                raise ValueError(f"Unsupported WiiM option: {opt}")
         else:
             raise ValueError(f"Unsupported WiiM command: {command}")
 
 
 # ===========================================================================
-# 2. BluOS (Bluesound / NAD) — BluOS_Controller.apk (port 11000 XML API)
+# 2. BluOS (Bluesound / NAD / Dali) — BluOS_Controller.apk (port 11000 XML)
 # ===========================================================================
 
 
@@ -200,6 +264,13 @@ class BluosAdapter(BaseApplianceAdapter):
         name = name_m.group(1) if name_m else f"BluOS ({self._host})"
         model = model_m.group(1) if model_m else "BluOS Player"
         service = self._tag(st, "service", "BluOS")
+        title = self._tag(st, "title1") or None
+        artist = self._tag(st, "title2") or None
+        album = self._tag(st, "title3") or None
+        shuffle = self._tag(st, "shuffle", "0") == "1"
+        rep_raw = self._tag(st, "repeat", "2")
+        repeat = "all" if rep_raw == "0" else ("one" if rep_raw == "1" else "off")
+
         return [
             ApplianceDevice(
                 uid=self.make_uid(self._host),
@@ -219,12 +290,19 @@ class BluosAdapter(BaseApplianceAdapter):
                 supports_start_pause=True,
                 supports_stop=True,
                 is_on=state == "running",
+                supported_programs=["BluOS", "Optical", "HDMI", "Bluetooth"],
                 extra={
                     "volume_level": round(vol_pct / 100.0, 2),
                     "volume_pct": vol_pct,
                     "is_volume_muted": muted,
                     "source": service,
                     "source_list": ["BluOS", "Optical", "HDMI", "Bluetooth"],
+                    "media_title": title,
+                    "media_artist": artist,
+                    "media_album": album,
+                    "shuffle": shuffle,
+                    "repeat": repeat,
+                    "presets": [{"id": str(i), "name": f"Preset {i}"} for i in range(1, 11)],
                 },
             )
         ]
@@ -246,13 +324,25 @@ class BluosAdapter(BaseApplianceAdapter):
         elif command == CMD_SET_VOLUME:
             await self._get(f"/Volume?level={_pct(params)}")
         elif command == CMD_SET_MUTE:
-            await self._get(f"/Volume?mute={1 if params.get('muted', True) else 0}")
+            await self._get(f"/Volume?mute={1 if _bool_opt(params.get('muted', True)) else 0}")
+        elif command == CMD_RECALL_PRESET:
+            pid = max(1, int(params.get("preset", 1)))
+            await self._get(f"/Preset?id={pid}")
+        elif command == CMD_SET_SHUFFLE:
+            await self._get(f"/Shuffle?state={1 if _bool_opt(params.get('shuffle', True)) else 0}")
+        elif command == CMD_SET_REPEAT:
+            rep = str(params.get("repeat", "off")).lower()
+            code = 0 if rep == "all" else (1 if rep == "one" else 2)
+            await self._get(f"/Repeat?state={code}")
+        elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
+            src = str(params.get("source") or params.get("program") or "Optical").lower()
+            await self._get(f"/Play?url=Capture%3Ahw%3A{quote(src, safe='')}")
         else:
             raise ValueError(f"Unsupported BluOS command: {command}")
 
 
 # ===========================================================================
-# 3. KEF Connect (KEF_Connect.apk: /api/getData & /api/setData + DSP keys)
+# 3. KEF Connect (KEF_Connect.apk: 109 DSP & player paths)
 # ===========================================================================
 
 
@@ -304,6 +394,7 @@ class KefAdapter(BaseApplianceAdapter):
         vol_pct = int((vol_obj or {}).get("i32_", 0)) if isinstance(vol_obj, dict) else 0
         source = str((src_obj or {}).get("kefPhysicalSource") or "wifi") if isinstance(src_obj, dict) else "wifi"
         is_on = source != "standby"
+        sources = ["wifi", "bluetooth", "tv", "optical", "coaxial", "analog", "usb"]
         return [
             ApplianceDevice(
                 uid=self.make_uid(self._host),
@@ -322,17 +413,29 @@ class KefAdapter(BaseApplianceAdapter):
                 supports_power=True,
                 supports_start_pause=True,
                 is_on=is_on,
-                supported_programs=["wifi", "bluetooth", "tv", "optical", "coaxial", "analog", "usb"],
+                supported_programs=sources,
                 supported_options={
                     "desk_mode": ["on", "off"],
+                    "wall_mode": ["on", "off"],
                     "bass_extension": ["less", "standard", "extra"],
                     "phase_correction": ["on", "off"],
+                    "dialog_level": ["on", "off"],
                 },
                 extra={
                     "volume_level": round(vol_pct / 100.0, 2),
                     "volume_pct": vol_pct,
                     "source": source,
-                    "source_list": ["wifi", "bluetooth", "tv", "optical", "coaxial", "analog", "usb"],
+                    "source_list": sources,
+                    "desk_mode": "off",
+                    "wall_mode": "off",
+                    "bass_extension": "standard",
+                    "phase_correction": "on",
+                    "dialog_level": "off",
+                    "numeric_controls": {
+                        "treble": {"label": "Aigus (Treble)", "value": 0, "min": -3, "max": 3, "step": 0.5, "unit": "dB"},
+                        "subwoofer_level": {"label": "Gain Caisson", "value": 0, "min": -10, "max": 10, "step": 1, "unit": "dB"},
+                        "balance": {"label": "Balance G/D", "value": 0, "min": -10, "max": 10, "step": 1},
+                    },
                 },
             )
         ]
@@ -348,21 +451,40 @@ class KefAdapter(BaseApplianceAdapter):
         elif command == CMD_SET_VOLUME:
             await self._set_data("player:volume", {"type": "i32_", "i32_": _pct(params)})
         elif command == CMD_SET_MUTE:
-            await self._set_data("settings:/mediaPlayer/mute", {"type": "bool_", "bool_": bool(params.get("muted", True))})
+            await self._set_data("settings:/mediaPlayer/mute", {"type": "bool_", "bool_": _bool_opt(params.get("muted", True))})
         elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
             src = str(params.get("source") or params.get("program") or "wifi").lower()
             await self._set_data("settings:/kef/play/physicalSource", {"type": "kefPhysicalSource", "kefPhysicalSource": src})
         elif command in (CMD_START, CMD_PAUSE):
             await self._set_data("player:player/control", {"control": "pause"}, role="activate")
+        elif command == CMD_NEXT_TRACK:
+            await self._set_data("player:player/control", {"control": "next"}, role="activate")
+        elif command == CMD_PREVIOUS_TRACK:
+            await self._set_data("player:player/control", {"control": "previous"}, role="activate")
+        elif command == CMD_SET_NUMERIC:
+            ctrl = str(params.get("control", ""))
+            val = float(params.get("value", 0))
+            if ctrl == "treble":
+                await self._set_data("settings:/kef/dsp/trebleAmount", {"type": "double_", "double_": val})
+            elif ctrl == "subwoofer_level":
+                await self._set_data("settings:/kef/dsp/subwooferGain", {"type": "double_", "double_": val})
+            elif ctrl == "balance":
+                await self._set_data("settings:/kef/dsp/balance", {"type": "i32_", "i32_": int(round(val))})
+            else:
+                raise ValueError(f"Unsupported KEF numeric control: {ctrl}")
         elif command == CMD_SET_OPTION:
             opt = str(params.get("option", ""))
             val = str(params.get("value", "")).lower()
             if opt == "desk_mode":
-                await self._set_data("settings:/kef/dsp/deskMode", {"type": "bool_", "bool_": val in ("on", "true", "1")})
+                await self._set_data("settings:/kef/dsp/deskMode", {"type": "bool_", "bool_": _bool_opt(val)})
+            elif opt == "wall_mode":
+                await self._set_data("settings:/kef/dsp/wallMode", {"type": "bool_", "bool_": _bool_opt(val)})
             elif opt == "bass_extension":
                 await self._set_data("settings:/kef/dsp/bassExtension", {"type": "kefBassExtension", "kefBassExtension": val})
             elif opt == "phase_correction":
-                await self._set_data("settings:/kef/dsp/phaseCorrection", {"type": "bool_", "bool_": val in ("on", "true", "1")})
+                await self._set_data("settings:/kef/dsp/phaseCorrection", {"type": "bool_", "bool_": _bool_opt(val)})
+            elif opt == "dialog_level":
+                await self._set_data("settings:/kef/dsp/v2/dialogueMode", {"type": "bool_", "bool_": _bool_opt(val)})
             else:
                 raise ValueError(f"Unsupported KEF option: {opt}")
         else:
@@ -370,7 +492,7 @@ class KefAdapter(BaseApplianceAdapter):
 
 
 # ===========================================================================
-# 4. Focal & Naim (Focal_Naim.apk: port 15081 REST /nowplaying /levels /power)
+# 4. Focal & Naim (Focal_Naim.apk: port 15081 REST /inputs/{id}?cmd=select)
 # ===========================================================================
 
 
@@ -415,6 +537,7 @@ class FocalNaimAdapter(BaseApplianceAdapter):
         transport = str(np.get("transportState") or "stopped").lower()
         state = "running" if transport == "playing" else ("paused" if transport == "paused" else "idle")
         source = str(np.get("sourceName") or np.get("source") or "Stream")
+        sources = ["hdmi", "digital1", "analogue1", "phono", "bluetooth", "airplay", "spotify", "tidal", "qobuz", "iradio"]
         return [
             ApplianceDevice(
                 uid=self.make_uid(str(sys_info.get("udn") or self._host)),
@@ -434,12 +557,22 @@ class FocalNaimAdapter(BaseApplianceAdapter):
                 supports_start_pause=True,
                 supports_stop=True,
                 is_on=state == "running",
+                supported_programs=sources,
+                supported_options={"loudness": ["on", "off"]},
                 extra={
                     "volume_level": round(vol_pct / 100.0, 2),
                     "volume_pct": vol_pct,
                     "is_volume_muted": muted,
                     "source": source,
-                    "source_list": ["AirPlay", "Spotify", "TIDAL", "HDMI", "Optical", "Bluetooth"],
+                    "source_list": sources,
+                    "media_title": np.get("title"),
+                    "media_artist": np.get("artistName"),
+                    "media_album": np.get("albumName"),
+                    "media_image_url": np.get("artwork"),
+                    "loudness": "off",
+                    "numeric_controls": {
+                        "balance": {"label": "Balance G/D", "value": int(levels.get("balance", 0)), "min": -10, "max": 10, "step": 1},
+                    },
                 },
             )
         ]
@@ -465,13 +598,24 @@ class FocalNaimAdapter(BaseApplianceAdapter):
         elif command == CMD_SET_VOLUME:
             await self._req("PUT", f"/levels/room?volume={_pct(params)}")
         elif command == CMD_SET_MUTE:
-            await self._req("PUT", f"/levels/room?mute={1 if params.get('muted', True) else 0}")
+            await self._req("PUT", f"/levels/room?mute={1 if _bool_opt(params.get('muted', True)) else 0}")
+        elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
+            src = str(params.get("source") or params.get("program") or "hdmi").lower()
+            await self._req("GET", f"/inputs/{quote(src, safe='')}?cmd=select")
+        elif command == CMD_RECALL_PRESET:
+            pid = str(params.get("preset", "1"))
+            await self._req("GET", f"/favourites/{quote(pid, safe='')}?cmd=play")
+        elif command == CMD_SET_NUMERIC and params.get("control") == "balance":
+            val = max(-10, min(10, int(round(float(params.get("value", 0))))))
+            await self._req("PUT", f"/levels/room?balance={val}")
+        elif command == CMD_SET_OPTION and params.get("option") == "loudness":
+            await self._req("PUT", f"/eq?loudness={1 if _bool_opt(params.get('value', False)) else 0}")
         else:
             raise ValueError(f"Unsupported Focal & Naim command: {command}")
 
 
 # ===========================================================================
-# 5. Bose (Bose.apk: SoundTouch port 8090 & Bose local /audio/volume)
+# 5. Bose (Bose.apk: SoundTouch port 8090 /select /bass /key presets)
 # ===========================================================================
 
 
@@ -523,6 +667,7 @@ class BoseAdapter(BaseApplianceAdapter):
         muted = self._tag(vol, "muteenabled", "false").lower() == "true"
         src_m = re.search(r'source="([^"]+)"', np)
         source = src_m.group(1) if src_m else "STANDBY"
+        sources = ["BLUETOOTH", "AUX", "PRODUCT", "SPOTIFY", "AIRPLAY"]
         return [
             ApplianceDevice(
                 uid=self.make_uid(self._host),
@@ -542,12 +687,20 @@ class BoseAdapter(BaseApplianceAdapter):
                 supports_start_pause=True,
                 supports_stop=True,
                 is_on=source != "STANDBY",
+                supported_programs=sources,
                 extra={
                     "volume_level": round(vol_pct / 100.0, 2),
                     "volume_pct": vol_pct,
                     "is_volume_muted": muted,
                     "source": source,
-                    "source_list": ["BLUETOOTH", "AUX", "TV", "SPOTIFY", "AIRPLAY"],
+                    "source_list": sources,
+                    "media_title": self._tag(np, "track") or None,
+                    "media_artist": self._tag(np, "artist") or None,
+                    "media_album": self._tag(np, "album") or None,
+                    "presets": [{"id": str(i), "name": f"Preset {i}"} for i in range(1, 7)],
+                    "numeric_controls": {
+                        "bass": {"label": "Graves (Bass)", "value": 0, "min": -9, "max": 0, "step": 1, "unit": "dB"},
+                    },
                 },
             )
         ]
@@ -572,17 +725,33 @@ class BoseAdapter(BaseApplianceAdapter):
             await self._req("POST", "/key", '<key state="press" sender="Gabbo">NEXT_TRACK</key>')
         elif command == CMD_PREVIOUS_TRACK:
             await self._req("POST", "/key", '<key state="press" sender="Gabbo">PREV_TRACK</key>')
+        elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
+            src = str(params.get("source") or params.get("program") or "AUX").upper()
+            await self._req("POST", "/select", f'<ContentItem source="{src}"></ContentItem>')
+        elif command == CMD_RECALL_PRESET:
+            pid = max(1, min(6, int(params.get("preset", 1))))
+            await self._req("POST", "/key", f'<key state="release" sender="Gabbo">PRESET_{pid}</key>')
+        elif command == CMD_SET_NUMERIC and params.get("control") == "bass":
+            val = max(-9, min(0, int(round(float(params.get("value", 0))))))
+            await self._req("POST", "/bass", f"<bass>{val}</bass>")
+        elif command == CMD_SET_SHUFFLE:
+            key = "SHUFFLE_ON" if _bool_opt(params.get("shuffle", True)) else "SHUFFLE_OFF"
+            await self._req("POST", "/key", f'<key state="press" sender="Gabbo">{key}</key>')
+        elif command == CMD_SET_REPEAT:
+            rep = str(params.get("repeat", "off")).lower()
+            key = "REPEAT_ONE" if rep == "one" else ("REPEAT_ALL" if rep == "all" else "REPEAT_OFF")
+            await self._req("POST", "/key", f'<key state="press" sender="Gabbo">{key}</key>')
         else:
             raise ValueError(f"Unsupported Bose command: {command}")
 
 
 # ===========================================================================
-# 6. Bang & Olufsen (Bang_Olufsen.apk: BeoZone / Mozart local REST API)
+# 6. Bang & Olufsen — Dual Engine: Mozart (/api/v1/*) + Legacy BeoZone (8080)
 # ===========================================================================
 
 
 class BangOlufsenAdapter(BaseApplianceAdapter):
-    """Local REST API adapter for Bang & Olufsen speakers & soundbars."""
+    """Local REST API adapter for Bang & Olufsen (Mozart v1 + BeoZone ASE)."""
 
     brand_key = "bang_olufsen"
     display_name = "Bang & Olufsen"
@@ -592,13 +761,14 @@ class BangOlufsenAdapter(BaseApplianceAdapter):
         super().__init__(session, config, entry_id)
         self._host = _clean_host(config)
         self._port = int(config.get(CONF_PORT) or 8080)
+        self._is_mozart: bool = self._port == 80
 
-    async def _req(self, method: str, path: str, json_body: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def _req(self, method: str, path: str, json_body: dict[str, Any] | None = None, port: int | None = None) -> dict[str, Any]:
         if not self._host:
             raise AdapterConnectionError("Bang & Olufsen local host IP is required")
         try:
             async with self.session.request(
-                method, f"http://{self._host}:{self._port}{path}", json=json_body
+                method, f"http://{self._host}:{port or self._port}{path}", json=json_body
             ) as resp:
                 if resp.status >= 400:
                     raise AdapterConnectionError(f"B&O HTTP error {resp.status}")
@@ -612,14 +782,32 @@ class BangOlufsenAdapter(BaseApplianceAdapter):
     async def async_authenticate(self) -> dict[str, Any] | None:
         if not self._host:
             raise AdapterAuthError("Adresse IP locale requise pour Bang & Olufsen")
-        await self._req("GET", "/BeoZone/Zone/Sound/Volume")
+        try:
+            await self._req("GET", "/BeoZone/Zone/Sound/Volume")
+            self._is_mozart = False
+        except AdapterConnectionError:
+            await self._req("GET", "/api/v1/playback/state", port=80)
+            self._is_mozart = True
+            self._port = 80
         return None
 
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
-        vol_resp = await self._req("GET", "/BeoZone/Zone/Sound/Volume")
-        spk = vol_resp.get("speaker") or {}
-        vol_pct = int(spk.get("level", 0))
-        muted = bool(spk.get("muted", False))
+        if self._is_mozart:
+            st = await self._req("GET", "/api/v1/playback/state", port=80)
+            vol_obj = (st.get("volume") or {}).get("level") or {}
+            vol_pct = int(vol_obj.get("level", 0)) if isinstance(vol_obj, dict) else 0
+            muted = bool(((st.get("volume") or {}).get("muted") or {}).get("muted", False))
+            src = str((st.get("source") or {}).get("name") or "B&O")
+            prog = str((st.get("progress") or {}).get("state") or "idle").lower()
+            state = "running" if prog == "play" else ("paused" if prog == "pause" else "idle")
+        else:
+            vol_resp = await self._req("GET", "/BeoZone/Zone/Sound/Volume")
+            spk = vol_resp.get("speaker") or {}
+            vol_pct = int(spk.get("level", 0))
+            muted = bool(spk.get("muted", False))
+            src = "B&O"
+            state = "idle"
+        sources = ["AirPlay", "Bluetooth", "Line-In", "Optical", "HDMI", "Spotify", "TIDAL"]
         return [
             ApplianceDevice(
                 uid=self.make_uid(self._host),
@@ -628,22 +816,24 @@ class BangOlufsenAdapter(BaseApplianceAdapter):
                 brand=self.brand_key,
                 brand_display=self.display_name,
                 adapter=self.__class__.__name__,
-                model="Bang & Olufsen Beoplay / Beosound",
+                model="Bang & Olufsen Mozart" if self._is_mozart else "Bang & Olufsen Beoplay / Beosound",
                 name=f"Bang & Olufsen ({self._host})",
                 category=ApplianceCategory.AUDIO,
                 connection_mode="local",
                 online=True,
-                state="idle",
+                state=state,
+                program_name=src,
                 supports_power=True,
                 supports_start_pause=True,
                 supports_stop=True,
                 is_on=True,
+                supported_programs=sources,
                 extra={
                     "volume_level": round(vol_pct / 100.0, 2),
                     "volume_pct": vol_pct,
                     "is_volume_muted": muted,
-                    "source": "B&O",
-                    "source_list": ["AirPlay", "Bluetooth", "Line-In", "Optical", "HDMI"],
+                    "source": src,
+                    "source_list": sources,
                 },
             )
         ]
@@ -652,16 +842,44 @@ class BangOlufsenAdapter(BaseApplianceAdapter):
         self, appliance_id: str, command: str, params: dict[str, Any] | None = None
     ) -> None:
         params = params or {}
+        if self._is_mozart:
+            if command == CMD_SET_VOLUME:
+                await self._req("PUT", "/api/v1/output/volume/speaker", {"level": _pct(params)}, port=80)
+            elif command == CMD_SET_MUTE:
+                await self._req("PUT", "/api/v1/output/volume/speaker/muted", {"muted": _bool_opt(params.get("muted", True))}, port=80)
+            elif command == CMD_START:
+                await self._req("POST", "/api/v1/playback/command/play", {}, port=80)
+            elif command == CMD_PAUSE:
+                await self._req("POST", "/api/v1/playback/command/pause", {}, port=80)
+            elif command == CMD_STOP:
+                await self._req("POST", "/api/v1/playback/command/stop", {}, port=80)
+            elif command == CMD_NEXT_TRACK:
+                await self._req("POST", "/api/v1/playback/command/skip", {}, port=80)
+            elif command == CMD_PREVIOUS_TRACK:
+                await self._req("POST", "/api/v1/playback/command/prev", {}, port=80)
+            elif command == CMD_POWER_OFF:
+                await self._req("POST", "/api/v1/power/standby", {}, port=80)
+            elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
+                src = str(params.get("source") or params.get("program") or "lineIn")
+                await self._req("POST", f"/api/v1/playback/sources/{quote(src, safe='')}", {}, port=80)
+            else:
+                raise ValueError(f"Unsupported Bang & Olufsen Mozart command: {command}")
+            return
+
         if command == CMD_SET_VOLUME:
             await self._req("PUT", "/BeoZone/Zone/Sound/Volume/Speaker/Level", {"level": _pct(params)})
         elif command == CMD_SET_MUTE:
-            await self._req("PUT", "/BeoZone/Zone/Sound/Volume/Speaker/Muted", {"muted": bool(params.get("muted", True))})
+            await self._req("PUT", "/BeoZone/Zone/Sound/Volume/Speaker/Muted", {"muted": _bool_opt(params.get("muted", True))})
         elif command == CMD_START:
             await self._req("POST", "/BeoZone/Zone/Stream/Play", {})
         elif command == CMD_PAUSE:
             await self._req("POST", "/BeoZone/Zone/Stream/Pause", {})
         elif command == CMD_STOP:
             await self._req("POST", "/BeoZone/Zone/Stream/Stop", {})
+        elif command == CMD_NEXT_TRACK:
+            await self._req("POST", "/BeoZone/Zone/Stream/Forward", {})
+        elif command == CMD_PREVIOUS_TRACK:
+            await self._req("POST", "/BeoZone/Zone/Stream/Backward", {})
         elif command == CMD_POWER_OFF:
             await self._req("PUT", "/BeoDevice/powerManagement/standby", {"standby": {"powerState": "standby"}})
         else:
@@ -669,8 +887,34 @@ class BangOlufsenAdapter(BaseApplianceAdapter):
 
 
 # ===========================================================================
-# 7. Philips TV (Philips_TV_Remote.xapk: JointSpace REST /6/* + Ambilight)
+# 7. Philips TV (Philips_TV_Remote.xapk: JointSpace v6 + Ambilight + Keys)
 # ===========================================================================
+
+_PHILIPS_KEYS = {
+    "up": "CursorUp",
+    "down": "CursorDown",
+    "left": "CursorLeft",
+    "right": "CursorRight",
+    "select": "Confirm",
+    "back": "Back",
+    "home": "Home",
+    "menu": "Options",
+    "info": "Info",
+    "ch_up": "ChannelStepUp",
+    "ch_down": "ChannelStepDown",
+    "play": "Play",
+    "pause": "Pause",
+    "stop": "Stop",
+}
+_PHILIPS_AMBILIGHT_STYLES = {
+    "Standard": ("FOLLOW_VIDEO", "STANDARD"),
+    "Natural": ("FOLLOW_VIDEO", "NATURAL"),
+    "Sports": ("FOLLOW_VIDEO", "SPORTS"),
+    "Vivid": ("FOLLOW_VIDEO", "VIVID"),
+    "Game": ("FOLLOW_VIDEO", "GAME"),
+    "Audio Lumina": ("FOLLOW_AUDIO", "LUMINA"),
+    "Lounge": ("FOLLOW_COLOR", "HOT_LAVA"),
+}
 
 
 class PhilipsTvAdapter(BaseApplianceAdapter):
@@ -722,6 +966,7 @@ class PhilipsTvAdapter(BaseApplianceAdapter):
         vol_pct = max(0, min(100, int(round((cur_v / max_v) * 100))))
         muted = bool(vol.get("muted", False))
         ambilight_on = str(amb.get("power", "Off")).lower() == "on"
+        sources = ["TV", "HDMI 1", "HDMI 2", "HDMI 3", "HDMI 4"]
         return [
             ApplianceDevice(
                 uid=self.make_uid(self._host),
@@ -738,16 +983,23 @@ class PhilipsTvAdapter(BaseApplianceAdapter):
                 state="running" if is_on else "idle",
                 program_name="TV" if is_on else "Veille",
                 supports_power=True,
+                supports_start_pause=True,
+                supports_stop=True,
                 is_on=is_on,
-                supported_programs=["TV", "HDMI 1", "HDMI 2", "HDMI 3", "HDMI 4"],
-                supported_options={"ambilight": ["on", "off"]},
+                supported_programs=sources,
+                supported_options={
+                    "ambilight": ["on", "off"],
+                    "ambilight_style": list(_PHILIPS_AMBILIGHT_STYLES.keys()),
+                },
                 extra={
                     "volume_level": round(vol_pct / 100.0, 2),
                     "volume_pct": vol_pct,
                     "is_volume_muted": muted,
-                    "ambilight": ambilight_on,
+                    "ambilight": "on" if ambilight_on else "off",
+                    "ambilight_style": "Standard",
                     "source": "TV",
-                    "source_list": ["TV", "HDMI 1", "HDMI 2", "HDMI 3", "HDMI 4"],
+                    "source_list": sources,
+                    "remote_keys": ["up", "down", "left", "right", "select", "back", "home", "menu", "info", "ch_up", "ch_down"],
                 },
             )
         ]
@@ -764,17 +1016,53 @@ class PhilipsTvAdapter(BaseApplianceAdapter):
             raw = int(round((_pct(params) / 100.0) * 60))
             await self._req("POST", "/6/audio/volume", {"current": raw, "muted": False})
         elif command == CMD_SET_MUTE:
-            await self._req("POST", "/6/audio/volume", {"muted": bool(params.get("muted", True))})
-        elif command == CMD_SET_OPTION and params.get("option") == "ambilight":
-            is_on = str(params.get("value", "")).lower() in ("on", "true", "1")
-            await self._req("POST", "/6/ambilight/power", {"power": "On" if is_on else "Off"})
+            await self._req("POST", "/6/audio/volume", {"muted": _bool_opt(params.get("muted", True))})
+        elif command == CMD_START:
+            await self._req("POST", "/6/input/key", {"key": "Play"})
+        elif command == CMD_PAUSE:
+            await self._req("POST", "/6/input/key", {"key": "Pause"})
+        elif command == CMD_STOP:
+            await self._req("POST", "/6/input/key", {"key": "Stop"})
+        elif command == CMD_SEND_KEY:
+            key = str(params.get("key", "")).lower()
+            mapped = _PHILIPS_KEYS.get(key)
+            if not mapped:
+                raise ValueError(f"Unsupported Philips TV key: {key}")
+            await self._req("POST", "/6/input/key", {"key": mapped})
+        elif command == CMD_SET_OPTION:
+            opt = str(params.get("option", ""))
+            val = str(params.get("value", ""))
+            if opt == "ambilight":
+                await self._req("POST", "/6/ambilight/power", {"power": "On" if _bool_opt(val) else "Off"})
+            elif opt == "ambilight_style":
+                style, algo = _PHILIPS_AMBILIGHT_STYLES.get(val, ("FOLLOW_VIDEO", "STANDARD"))
+                await self._req(
+                    "POST",
+                    "/6/ambilight/currentconfiguration",
+                    {"styleName": style, "isExpert": False, "menuSetting": algo},
+                )
+            else:
+                raise ValueError(f"Unsupported Philips TV option: {opt}")
         else:
             raise ValueError(f"Unsupported Philips TV command: {command}")
 
 
 # ===========================================================================
-# 8. Roku (Roku_Remote.xapk: ECP port 8060 /query/* & /keypress/*)
+# 8. Roku & TCL Roku TV (Roku_Remote.xapk: ECP port 8060 /launch & /keypress)
 # ===========================================================================
+
+_ROKU_KEYS = {
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "select": "Select",
+    "back": "Back",
+    "home": "Home",
+    "info": "Info",
+    "ch_up": "ChannelUp",
+    "ch_down": "ChannelDown",
+}
 
 
 class RokuAdapter(BaseApplianceAdapter):
@@ -788,6 +1076,7 @@ class RokuAdapter(BaseApplianceAdapter):
         super().__init__(session, config, entry_id)
         self._host = _clean_host(config)
         self._port = int(config.get(CONF_PORT) or 8060)
+        self._apps_map: dict[str, str] = {}
 
     async def _req(self, method: str, path: str) -> str:
         if not self._host:
@@ -819,6 +1108,7 @@ class RokuAdapter(BaseApplianceAdapter):
         pwr = self._tag(info, "power-mode", "PowerOn").lower()
         is_on = pwr == "poweron"
         app_name = self._tag(active, "app", "Home")
+        sources = ["Home", "HDMI 1", "HDMI 2", "HDMI 3", "Netflix", "YouTube", "Prime Video"]
         return [
             ApplianceDevice(
                 uid=self.make_uid(self._tag(info, "serial-number", self._host)),
@@ -837,28 +1127,67 @@ class RokuAdapter(BaseApplianceAdapter):
                 supports_power=True,
                 supports_start_pause=True,
                 is_on=is_on,
-                extra={"source": app_name, "source_list": ["Home", "Netflix", "YouTube", "Prime Video", "HDMI 1"]},
+                supported_programs=sources,
+                extra={
+                    "source": app_name,
+                    "source_list": sources,
+                    "remote_keys": list(_ROKU_KEYS.keys()),
+                },
             )
         ]
 
     async def async_execute_command(
         self, appliance_id: str, command: str, params: dict[str, Any] | None = None
     ) -> None:
+        params = params or {}
         if command == CMD_POWER_ON:
             await self._req("POST", "/keypress/PowerOn")
         elif command == CMD_POWER_OFF:
             await self._req("POST", "/keypress/PowerOff")
         elif command in (CMD_START, CMD_PAUSE):
             await self._req("POST", "/keypress/Play")
+        elif command == CMD_NEXT_TRACK:
+            await self._req("POST", "/keypress/Fwd")
+        elif command == CMD_PREVIOUS_TRACK:
+            await self._req("POST", "/keypress/Rev")
         elif command == CMD_SET_MUTE:
             await self._req("POST", "/keypress/VolumeMute")
+        elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
+            src = str(params.get("source") or params.get("program") or "Home")
+            if src.upper().startswith("HDMI"):
+                num = src.upper().replace("HDMI", "").strip()
+                await self._req("POST", f"/keypress/InputHDMI{num}")
+            elif src.lower() == "home":
+                await self._req("POST", "/keypress/Home")
+            elif src in self._apps_map:
+                await self._req("POST", f"/launch/{self._apps_map[src]}")
+            else:
+                await self._req("POST", f"/keypress/Input{src.replace(' ', '')}")
+        elif command == CMD_SEND_KEY:
+            key = str(params.get("key", "")).lower()
+            mapped = _ROKU_KEYS.get(key)
+            if not mapped:
+                raise ValueError(f"Unsupported Roku key: {key}")
+            await self._req("POST", f"/keypress/{mapped}")
         else:
             raise ValueError(f"Unsupported Roku command: {command}")
 
 
 # ===========================================================================
-# 9. Kodi (Kodi_Kore_Remote.apk: JSON-RPC port 8080 /jsonrpc)
+# 9. Kodi (Kodi_Kore_Remote.apk: 72 JSON-RPC methods)
 # ===========================================================================
+
+_KODI_KEYS = {
+    "up": "Input.Up",
+    "down": "Input.Down",
+    "left": "Input.Left",
+    "right": "Input.Right",
+    "select": "Input.Select",
+    "back": "Input.Back",
+    "home": "Input.Home",
+    "info": "Input.Info",
+    "menu": "Input.ContextMenu",
+}
 
 
 class KodiAdapter(BaseApplianceAdapter):
@@ -927,11 +1256,16 @@ class KodiAdapter(BaseApplianceAdapter):
                 supports_start_pause=True,
                 supports_stop=True,
                 is_on=True,
+                supported_programs=["Films", "Séries", "Musique", "TV"],
                 extra={
                     "volume_level": round(vol_pct / 100.0, 2),
                     "volume_pct": vol_pct,
                     "is_volume_muted": muted,
                     "source": str(active_type or "Kodi"),
+                    "source_list": ["Films", "Séries", "Musique", "TV"],
+                    "shuffle": False,
+                    "repeat": "off",
+                    "remote_keys": list(_KODI_KEYS.keys()),
                 },
             )
         ]
@@ -943,7 +1277,7 @@ class KodiAdapter(BaseApplianceAdapter):
         if command == CMD_SET_VOLUME:
             await self._rpc("Application.SetVolume", {"volume": _pct(params)})
         elif command == CMD_SET_MUTE:
-            await self._rpc("Application.SetMute", {"mute": bool(params.get("muted", True))})
+            await self._rpc("Application.SetMute", {"mute": _bool_opt(params.get("muted", True))})
         elif command in (CMD_START, CMD_PAUSE):
             await self._rpc("Player.PlayPause", {"playerid": 1})
         elif command == CMD_STOP:
@@ -952,5 +1286,19 @@ class KodiAdapter(BaseApplianceAdapter):
             await self._rpc("Player.GoTo", {"playerid": 1, "to": "next"})
         elif command == CMD_PREVIOUS_TRACK:
             await self._rpc("Player.GoTo", {"playerid": 1, "to": "previous"})
+        elif command == CMD_SET_SHUFFLE:
+            await self._rpc("Player.SetShuffle", {"playerid": 1, "shuffle": _bool_opt(params.get("shuffle", True))})
+        elif command == CMD_SET_REPEAT:
+            await self._rpc("Player.SetRepeat", {"playerid": 1, "repeat": str(params.get("repeat", "off")).lower()})
+        elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
+            win_map = {"films": "videos", "séries": "videos", "musique": "music", "tv": "tvchannels"}
+            win = win_map.get(str(params.get("source") or params.get("program") or "").lower(), "home")
+            await self._rpc("GUI.ActivateWindow", {"window": win})
+        elif command == CMD_SEND_KEY:
+            key = str(params.get("key", "")).lower()
+            rpc_method = _KODI_KEYS.get(key)
+            if not rpc_method:
+                raise ValueError(f"Unsupported Kodi key: {key}")
+            await self._rpc(rpc_method)
         else:
             raise ValueError(f"Unsupported Kodi command: {command}")
