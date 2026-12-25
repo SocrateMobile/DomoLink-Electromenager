@@ -1041,6 +1041,34 @@ class SonosAdapter(BaseApplianceAdapter):
         vol_pct = int(self._tag(vol_xml, "CurrentVolume", "0") or 0)
         is_muted = self._tag(mute_xml, "CurrentMute", "0") in ("1", "true", "True")
 
+        room_name = f"Sonos ({self._host})"
+        zone_groups: list[str] = []
+        try:
+            props_xml = await self._soap(
+                "/DeviceProperties/Control",
+                "DeviceProperties",
+                "GetZoneAttributes",
+                "",
+            )
+            zname = self._tag(props_xml, "CurrentZoneName", "")
+            if zname:
+                room_name = f"Sonos {zname}"
+        except Exception:
+            pass
+        try:
+            topo_xml = await self._soap(
+                "/ZoneGroupTopology/Control",
+                "ZoneGroupTopology",
+                "GetZoneGroupState",
+                "",
+            )
+            raw_state = self._tag(topo_xml, "ZoneGroupState", "")
+            if raw_state:
+                unescaped = raw_state.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"')
+                zone_groups = sorted(set(re.findall(r'ZoneName="([^"]+)"', unescaped)))
+        except Exception:
+            pass
+
         return [
             ApplianceDevice(
                 uid=self.make_uid(self._host),
@@ -1050,7 +1078,7 @@ class SonosAdapter(BaseApplianceAdapter):
                 brand_display=self.display_name,
                 adapter=self.__class__.__name__,
                 model="Sonos (UPnP)",
-                name=f"Sonos ({self._host})",
+                name=room_name,
                 category=ApplianceCategory.AUDIO,
                 connection_mode="local",
                 online=True,
@@ -1073,6 +1101,7 @@ class SonosAdapter(BaseApplianceAdapter):
                     "is_volume_muted": is_muted,
                     "source": "Sonos",
                     "source_list": ["Sonos", "TV", "Line-In"],
+                    "zone_groups": zone_groups,
                     "shuffle": False,
                     "repeat": "off",
                     "night_mode": "off",

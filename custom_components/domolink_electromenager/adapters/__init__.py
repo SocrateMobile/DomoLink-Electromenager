@@ -43,12 +43,19 @@ from .multimedia_extended import (
     WiimAdapter,
 )
 from .multimedia_more import (
+    AppleTvAdapter,
     BowersWilkinsAdapter,
     CambridgeAudioAdapter,
+    FireTvAdapter,
     GoogleCastAdapter,
+    HarmanKardonAdapter,
+    HeosAdapter,
     HisenseTvAdapter,
+    JblOneAdapter,
     KlipschAdapter,
+    MarshallAdapter,
     PanasonicTvAdapter,
+    SamsungTizenAdapter,
     SennheiserAdapter,
     SpotifyConnectAdapter,
     TclTvAdapter,
@@ -106,6 +113,13 @@ ADAPTER_REGISTRY: dict[str, type[BaseApplianceAdapter]] = {
     "bowers_wilkins": BowersWilkinsAdapter,
     "hisense_tv": HisenseTvAdapter,
     "tcl_tv": TclTvAdapter,
+    "heos": HeosAdapter,
+    "samsung_tizen": SamsungTizenAdapter,
+    "apple_tv": AppleTvAdapter,
+    "fire_tv": FireTvAdapter,
+    "jbl": JblOneAdapter,
+    "harman_kardon": HarmanKardonAdapter,
+    "marshall": MarshallAdapter,
 }
 
 

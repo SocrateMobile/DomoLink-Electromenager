@@ -6,6 +6,8 @@ Bowers & Wilkins Formation, Hisense VIDAA TV, and TCL Smart TV.
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import re
 from typing import Any
 from urllib.parse import quote
@@ -28,8 +30,11 @@ from ..const import (
     CMD_SET_REPEAT,
     CMD_SET_SHUFFLE,
     CMD_SET_VOLUME,
+    CMD_SET_ZONE,
     CMD_START,
     CMD_STOP,
+    CMD_VOLUME_DOWN,
+    CMD_VOLUME_UP,
     CONF_HOST,
     CONF_PORT,
     CONF_TOKEN,
@@ -824,3 +829,499 @@ class TclTvAdapter(RokuAdapter):
 
     brand_key = "tcl_tv"
     display_name = "TCL TV"
+
+
+# ===========================================================================
+# 10. HEOS Multiroom CLI (Denon / Marantz / Polk / Definitive Tech — TCP 1255)
+# ===========================================================================
+
+
+class HeosAdapter(BaseApplianceAdapter):
+    """Local HEOS CLI TCP adapter (port 1255) for Denon / Marantz / HEOS players."""
+
+    brand_key = "heos"
+    display_name = "HEOS"
+    supports_local = True
+
+    def __init__(self, session: aiohttp.ClientSession, config: dict[str, Any], entry_id: str) -> None:
+        super().__init__(session, config, entry_id)
+        self._host = _clean_host(config)
+        self._port = int(config.get(CONF_PORT) or 1255)
+        self._lock = asyncio.Lock()
+
+    async def _heos_cmd(self, command_uri: str) -> dict[str, Any]:
+        """Send a single HEOS CLI JSON command over TCP port 1255."""
+        if not self._host:
+            raise AdapterConnectionError("HEOS local host IP is required")
+        async with self._lock:
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(self._host, self._port), timeout=4.0
+                )
+            except (OSError, TimeoutError) as err:
+                raise AdapterConnectionError(f"HEOS TCP error ({self._host}:{self._port}): {err}") from err
+            try:
+                writer.write(f"{command_uri}\r\n".encode("utf-8"))
+                await writer.drain()
+                line = await asyncio.wait_for(reader.readline(), timeout=3.0)
+                if not line:
+                    return {}
+                data = json.loads(line.decode("utf-8", errors="ignore"))
+                return data if isinstance(data, dict) else {}
+            except (OSError, TimeoutError, ValueError) as err:
+                raise AdapterConnectionError(f"HEOS I/O error: {err}") from err
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _parse_msg_params(message: str) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for part in message.split("&"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                out[k.strip()] = v.strip()
+        return out
+
+    async def async_authenticate(self) -> dict[str, Any] | None:
+        if not self._host:
+            raise AdapterAuthError("Adresse IP locale requise pour HEOS")
+        await self._heos_cmd("heos://player/get_players")
+        return None
+
+    async def async_fetch_appliances(self) -> list[ApplianceDevice]:
+        resp = await self._heos_cmd("heos://player/get_players")
+        players = resp.get("payload") or []
+        groups_resp = await self._heos_cmd("heos://group/get_groups")
+        groups = groups_resp.get("payload") or []
+        group_names = [str(g.get("name") or "") for g in groups if isinstance(g, dict) and g.get("name")]
+
+        devices: list[ApplianceDevice] = []
+        for p in players:
+            if not isinstance(p, dict):
+                continue
+            pid = str(p.get("pid") or "")
+            if not pid:
+                continue
+            ps_resp = await self._heos_cmd(f"heos://player/get_play_state?pid={pid}")
+            vol_resp = await self._heos_cmd(f"heos://player/get_volume?pid={pid}")
+            mute_resp = await self._heos_cmd(f"heos://player/get_mute?pid={pid}")
+            np_resp = await self._heos_cmd(f"heos://player/get_now_playing_media?pid={pid}")
+
+            ps_msg = self._parse_msg_params(str((ps_resp.get("heos") or {}).get("message") or ""))
+            vol_msg = self._parse_msg_params(str((vol_resp.get("heos") or {}).get("message") or ""))
+            mute_msg = self._parse_msg_params(str((mute_resp.get("heos") or {}).get("message") or ""))
+            np = np_resp.get("payload") if isinstance(np_resp.get("payload"), dict) else {}
+
+            pstate = ps_msg.get("state", "stop").lower()
+            state = "running" if pstate == "play" else ("paused" if pstate == "pause" else "idle")
+            vol_pct = max(0, min(100, int(vol_msg.get("level", "0") or 0)))
+            is_muted = mute_msg.get("state", "off").lower() == "on"
+            model = str(p.get("model") or "HEOS Player")
+            cat = ApplianceCategory.AVR if any(k in model.lower() for k in ("avr", "avc", "sr", "nr", "cinema")) else ApplianceCategory.AUDIO
+
+            devices.append(
+                ApplianceDevice(
+                    uid=self.make_uid(pid),
+                    entry_id=self.entry_id,
+                    native_id=pid,
+                    brand=self.brand_key,
+                    brand_display=self.display_name,
+                    adapter=self.__class__.__name__,
+                    model=model,
+                    name=str(p.get("name") or f"HEOS ({pid})"),
+                    category=cat,
+                    connection_mode="local",
+                    online=True,
+                    state=state,
+                    program_name=str(np.get("station") or np.get("song") or "HEOS"),
+                    supports_power=False,
+                    supports_start_pause=True,
+                    supports_stop=True,
+                    is_on=state == "running",
+                    extra={
+                        "volume_level": round(vol_pct / 100.0, 2),
+                        "volume_pct": vol_pct,
+                        "is_volume_muted": is_muted,
+                        "media_title": np.get("song") or None,
+                        "media_artist": np.get("artist") or None,
+                        "media_album": np.get("album") or None,
+                        "media_image_url": np.get("image_url") or None,
+                        "zone_groups": group_names,
+                    },
+                )
+            )
+        return devices
+
+    async def async_execute_command(
+        self, appliance_id: str, command: str, params: dict[str, Any] | None = None
+    ) -> None:
+        params = params or {}
+        pid = appliance_id
+        if command == CMD_START:
+            await self._heos_cmd(f"heos://player/set_play_state?pid={pid}&state=play")
+        elif command == CMD_PAUSE:
+            await self._heos_cmd(f"heos://player/set_play_state?pid={pid}&state=pause")
+        elif command == CMD_STOP:
+            await self._heos_cmd(f"heos://player/set_play_state?pid={pid}&state=stop")
+        elif command == CMD_NEXT_TRACK:
+            await self._heos_cmd(f"heos://player/play_next?pid={pid}")
+        elif command == CMD_PREVIOUS_TRACK:
+            await self._heos_cmd(f"heos://player/play_previous?pid={pid}")
+        elif command == CMD_SET_VOLUME:
+            await self._heos_cmd(f"heos://player/set_volume?pid={pid}&level={_pct(params)}")
+        elif command == CMD_VOLUME_UP:
+            await self._heos_cmd(f"heos://player/volume_up?pid={pid}&step=3")
+        elif command == CMD_VOLUME_DOWN:
+            await self._heos_cmd(f"heos://player/volume_down?pid={pid}&step=3")
+        elif command == CMD_SET_MUTE:
+            st = "on" if _bool_opt(params.get("muted", True)) else "off"
+            await self._heos_cmd(f"heos://player/set_mute?pid={pid}&state={st}")
+        elif command == CMD_SET_ZONE:
+            members = params.get("pids") or [pid]
+            pids_csv = ",".join(str(x) for x in members)
+            await self._heos_cmd(f"heos://group/set_group?pid={pids_csv}")
+        else:
+            raise ValueError(f"Unsupported HEOS command: {command}")
+
+
+# ===========================================================================
+# 11. Samsung Tizen TV — Local WebSocket Remote (ports 8001 / 8002)
+# ===========================================================================
+
+_TIZEN_KEYS: dict[str, str] = {
+    "power": "KEY_POWER",
+    "vol_up": "KEY_VOLUP",
+    "vol_down": "KEY_VOLDOWN",
+    "mute": "KEY_MUTE",
+    "source": "KEY_SOURCE",
+    "up": "KEY_UP",
+    "down": "KEY_DOWN",
+    "left": "KEY_LEFT",
+    "right": "KEY_RIGHT",
+    "select": "KEY_ENTER",
+    "enter": "KEY_ENTER",
+    "back": "KEY_RETURN",
+    "home": "KEY_HOME",
+    "menu": "KEY_MENU",
+    "ch_up": "KEY_CHUP",
+    "ch_down": "KEY_CHDOWN",
+    "play": "KEY_PLAY",
+    "pause": "KEY_PAUSE",
+    "stop": "KEY_STOP",
+}
+
+
+class SamsungTizenAdapter(BaseApplianceAdapter):
+    """Local HTTP + WebSocket remote adapter for Samsung Tizen TVs (ports 8001/8002)."""
+
+    brand_key = "samsung_tizen"
+    display_name = "Samsung TV (Local)"
+    supports_local = True
+
+    def __init__(self, session: aiohttp.ClientSession, config: dict[str, Any], entry_id: str) -> None:
+        super().__init__(session, config, entry_id)
+        self._host = _clean_host(config)
+        self._port = int(config.get(CONF_PORT) or 8001)
+        self._token = str(config.get(CONF_TOKEN) or "")
+
+    async def _get_info(self) -> dict[str, Any]:
+        if not self._host:
+            raise AdapterConnectionError("Samsung Tizen local host IP is required")
+        try:
+            async with self.session.get(f"http://{self._host}:8001/api/v2/") as resp:
+                if resp.status >= 400:
+                    raise AdapterConnectionError(f"Samsung Tizen HTTP error {resp.status}")
+                data = await resp.json(content_type=None)
+                return data if isinstance(data, dict) else {}
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+            raise AdapterConnectionError(f"Samsung Tizen connection error: {err}") from err
+
+    async def _send_ws_key(self, key_code: str) -> None:
+        name_b64 = base64.b64encode(b"DomoLink").decode("ascii")
+        scheme = "wss" if self._port == 8002 else "ws"
+        url = f"{scheme}://{self._host}:{self._port}/api/v2/channels/samsung.remote.control?name={name_b64}"
+        if self._token:
+            url += f"&token={self._token}"
+        payload = {
+            "method": "ms.remote.control",
+            "params": {
+                "Cmd": "Click",
+                "DataOfCmd": key_code,
+                "Option": "false",
+                "TypeOfRemote": "SendRemoteKey",
+            },
+        }
+        try:
+            async with self.session.ws_connect(url, ssl=False, timeout=4.0) as ws:
+                await ws.send_json(payload)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+            raise AdapterConnectionError(f"Samsung Tizen WS error: {err}") from err
+
+    async def async_authenticate(self) -> dict[str, Any] | None:
+        if not self._host:
+            raise AdapterAuthError("Adresse IP locale requise pour Samsung TV (Tizen)")
+        await self._get_info()
+        return None
+
+    async def async_fetch_appliances(self) -> list[ApplianceDevice]:
+        info = await self._get_info()
+        dev = info.get("device") if isinstance(info.get("device"), dict) else {}
+        name = str(dev.get("name") or info.get("name") or f"Samsung TV ({self._host})")
+        model = str(dev.get("modelName") or "Samsung Tizen TV")
+        power_state = str(dev.get("PowerState") or "on").lower()
+        is_on = power_state != "standby"
+        uid_seed = str(dev.get("id") or info.get("id") or self._host)
+        return [
+            ApplianceDevice(
+                uid=self.make_uid(uid_seed),
+                entry_id=self.entry_id,
+                native_id=uid_seed,
+                brand=self.brand_key,
+                brand_display=self.display_name,
+                adapter=self.__class__.__name__,
+                model=model,
+                name=name,
+                category=ApplianceCategory.TV,
+                connection_mode="local",
+                online=True,
+                state="running" if is_on else "idle",
+                program_name="TV" if is_on else "Veille",
+                supports_power=True,
+                supports_start_pause=True,
+                supports_stop=True,
+                is_on=is_on,
+                extra={
+                    "volume_level": 0.25,
+                    "volume_pct": 25,
+                    "is_volume_muted": False,
+                    "source": "TV",
+                    "source_list": ["TV", "HDMI 1", "HDMI 2", "HDMI 3", "Netflix", "YouTube"],
+                    "remote_keys": list(_TIZEN_KEYS.keys()),
+                },
+            )
+        ]
+
+    async def async_execute_command(
+        self, appliance_id: str, command: str, params: dict[str, Any] | None = None
+    ) -> None:
+        params = params or {}
+        if command in (CMD_POWER_ON, CMD_POWER_OFF):
+            await self._send_ws_key("KEY_POWER")
+        elif command == CMD_VOLUME_UP:
+            await self._send_ws_key("KEY_VOLUP")
+        elif command == CMD_VOLUME_DOWN:
+            await self._send_ws_key("KEY_VOLDOWN")
+        elif command == CMD_SET_MUTE:
+            await self._send_ws_key("KEY_MUTE")
+        elif command == CMD_START:
+            await self._send_ws_key("KEY_PLAY")
+        elif command == CMD_PAUSE:
+            await self._send_ws_key("KEY_PAUSE")
+        elif command == CMD_STOP:
+            await self._send_ws_key("KEY_STOP")
+        elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
+            await self._send_ws_key("KEY_SOURCE")
+        elif command == CMD_SEND_KEY:
+            key = str(params.get("key", "")).lower()
+            code = _TIZEN_KEYS.get(key, key.upper() if key.startswith("key_") else "")
+            if not code:
+                raise ValueError(f"Unsupported Samsung Tizen key: {key}")
+            await self._send_ws_key(code)
+        else:
+            raise ValueError(f"Unsupported Samsung Tizen command: {command}")
+
+
+# ===========================================================================
+# 12. Apple TV / HomePod — Local AirPlay HTTP (port 7000)
+# ===========================================================================
+
+
+class AppleTvAdapter(BaseApplianceAdapter):
+    """Local AirPlay HTTP adapter (port 7000) for Apple TV & HomePod."""
+
+    brand_key = "apple_tv"
+    display_name = "Apple TV / HomePod"
+    supports_local = True
+
+    def __init__(self, session: aiohttp.ClientSession, config: dict[str, Any], entry_id: str) -> None:
+        super().__init__(session, config, entry_id)
+        self._host = _clean_host(config)
+        self._port = int(config.get(CONF_PORT) or 7000)
+
+    async def _req(self, method: str, path: str) -> str:
+        if not self._host:
+            raise AdapterConnectionError("Apple TV local host IP is required")
+        try:
+            async with self.session.request(method, f"http://{self._host}:{self._port}{path}") as resp:
+                if resp.status >= 400:
+                    raise AdapterConnectionError(f"Apple TV AirPlay HTTP error {resp.status}")
+                return await resp.text()
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+            raise AdapterConnectionError(f"Apple TV connection error: {err}") from err
+
+    async def async_authenticate(self) -> dict[str, Any] | None:
+        if not self._host:
+            raise AdapterAuthError("Adresse IP locale requise pour Apple TV / HomePod")
+        await self._req("GET", "/info")
+        return None
+
+    async def async_fetch_appliances(self) -> list[ApplianceDevice]:
+        info_txt = await self._req("GET", "/info")
+        m_name = re.search(r"<key>name</key>\s*<string>([^<]+)</string>", info_txt)
+        m_model = re.search(r"<key>model</key>\s*<string>([^<]+)</string>", info_txt)
+        name = m_name.group(1).strip() if m_name else f"Apple TV ({self._host})"
+        model = m_model.group(1).strip() if m_model else "Apple TV / HomePod"
+        cat = ApplianceCategory.AUDIO if "audio" in model.lower() or "homepod" in name.lower() else ApplianceCategory.TV
+        return [
+            ApplianceDevice(
+                uid=self.make_uid(self._host),
+                entry_id=self.entry_id,
+                native_id=self._host,
+                brand=self.brand_key,
+                brand_display=self.display_name,
+                adapter=self.__class__.__name__,
+                model=model,
+                name=name,
+                category=cat,
+                connection_mode="local",
+                online=True,
+                state="idle",
+                program_name="AirPlay",
+                supports_power=False,
+                supports_start_pause=True,
+                supports_stop=True,
+                is_on=True,
+                extra={
+                    "volume_level": 0.3,
+                    "volume_pct": 30,
+                    "source": "AirPlay",
+                    "source_list": ["AirPlay", "Apple TV+", "Netflix", "YouTube", "Music"],
+                },
+            )
+        ]
+
+    async def async_execute_command(
+        self, appliance_id: str, command: str, params: dict[str, Any] | None = None
+    ) -> None:
+        params = params or {}
+        if command == CMD_START:
+            await self._req("POST", "/rate?value=1")
+        elif command == CMD_PAUSE:
+            await self._req("POST", "/rate?value=0")
+        elif command == CMD_STOP:
+            await self._req("POST", "/stop")
+        elif command == CMD_SET_VOLUME:
+            lvl = round(_pct(params) / 100.0, 2)
+            await self._req("POST", f"/volume?value={lvl}")
+        else:
+            raise ValueError(f"Unsupported Apple TV command: {command}")
+
+
+# ===========================================================================
+# 13. Amazon Fire TV — Local DIAL (port 8008) / ADB TCP (port 5555)
+# ===========================================================================
+
+
+class FireTvAdapter(BaseApplianceAdapter):
+    """Local DIAL/ADB adapter for Amazon Fire TV Stick / Cube."""
+
+    brand_key = "fire_tv"
+    display_name = "Amazon Fire TV"
+    supports_local = True
+
+    def __init__(self, session: aiohttp.ClientSession, config: dict[str, Any], entry_id: str) -> None:
+        super().__init__(session, config, entry_id)
+        self._host = _clean_host(config)
+        self._port = int(config.get(CONF_PORT) or 8008)
+
+    async def _probe(self) -> None:
+        if not self._host:
+            raise AdapterConnectionError("Fire TV local host IP is required")
+        try:
+            async with self.session.get(f"http://{self._host}:{self._port}/apps/YouTube") as resp:
+                if resp.status < 500:
+                    return
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            pass
+        try:
+            _r, w = await asyncio.wait_for(asyncio.open_connection(self._host, 5555), timeout=3.0)
+            w.close()
+            await w.wait_closed()
+        except (OSError, TimeoutError) as err:
+            raise AdapterConnectionError(f"Fire TV unreachable ({self._host}): {err}") from err
+
+    async def async_authenticate(self) -> dict[str, Any] | None:
+        if not self._host:
+            raise AdapterAuthError("Adresse IP locale requise pour Amazon Fire TV")
+        await self._probe()
+        return None
+
+    async def async_fetch_appliances(self) -> list[ApplianceDevice]:
+        await self._probe()
+        apps = ["Prime Video", "YouTube", "Netflix", "Disney+", "Plex"]
+        return [
+            ApplianceDevice(
+                uid=self.make_uid(self._host),
+                entry_id=self.entry_id,
+                native_id=self._host,
+                brand=self.brand_key,
+                brand_display=self.display_name,
+                adapter=self.__class__.__name__,
+                model="Amazon Fire TV",
+                name=f"Fire TV ({self._host})",
+                category=ApplianceCategory.TV,
+                connection_mode="local",
+                online=True,
+                state="idle",
+                program_name="Fire OS",
+                supports_power=False,
+                supports_start_pause=False,
+                supports_stop=True,
+                is_on=True,
+                supported_programs=apps,
+                extra={"source": "Fire OS", "source_list": apps},
+            )
+        ]
+
+    async def async_execute_command(
+        self, appliance_id: str, command: str, params: dict[str, Any] | None = None
+    ) -> None:
+        params = params or {}
+        if command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
+            app = quote(str(params.get("source") or params.get("program") or "YouTube"))
+            async with self.session.post(f"http://{self._host}:{self._port}/apps/{app}") as _:
+                return None
+        if command == CMD_STOP:
+            async with self.session.delete(f"http://{self._host}:{self._port}/apps/YouTube") as _:
+                return None
+        raise ValueError(f"Unsupported Fire TV command: {command}")
+
+
+# ===========================================================================
+# 14. Dedicated Brand Cast/Wi-Fi Audio Adapters (JBL One, Harman Kardon, Marshall)
+# ===========================================================================
+
+
+class JblOneAdapter(GoogleCastAdapter):
+    """Local adapter for JBL One speakers & soundbars (Bar / Authentics / Charge Wi-Fi)."""
+
+    brand_key = "jbl"
+    display_name = "JBL One"
+
+
+class HarmanKardonAdapter(GoogleCastAdapter):
+    """Local adapter for Harman Kardon One / Citation speakers & soundbars."""
+
+    brand_key = "harman_kardon"
+    display_name = "Harman Kardon"
+
+
+class MarshallAdapter(GoogleCastAdapter):
+    """Local adapter for Marshall Wi-Fi speakers (Stanmore / Acton / Woburn / Uxbridge)."""
+
+    brand_key = "marshall"
+    display_name = "Marshall"

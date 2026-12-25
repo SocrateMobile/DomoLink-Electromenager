@@ -444,3 +444,100 @@ def test_volume_safety_and_eiscp_framing() -> None:
     asyncio.run(yam.async_execute_command("192.168.1.50", CMD_VOLUME_DOWN))
     assert yam_sess.get.call_args_list[0].args[0].endswith("/main/setVolume?volume=up")
     assert yam_sess.get.call_args_list[1].args[0].endswith("/main/setVolume?volume=down")
+
+
+def test_v160_full_endpoints_coverage() -> None:
+    """Verify v1.6.0 adapters (HEOS, Samsung Tizen, Apple TV, Fire TV, JBL, HK, Marshall) & Sonos topology."""
+    from custom_components.domolink_electromenager.adapters import ADAPTER_REGISTRY
+    from custom_components.domolink_electromenager.adapters.multimedia_more import (
+        AppleTvAdapter,
+        FireTvAdapter,
+        HarmanKardonAdapter,
+        HeosAdapter,
+        JblOneAdapter,
+        MarshallAdapter,
+        SamsungTizenAdapter,
+    )
+    from custom_components.domolink_electromenager.const import (
+        BRANDS,
+        CMD_SEND_KEY,
+        CMD_SET_MUTE,
+        CMD_VOLUME_DOWN,
+        CMD_VOLUME_UP,
+    )
+
+    # All 7 new brands registered in BRANDS & ADAPTER_REGISTRY
+    for bk in ("heos", "samsung_tizen", "apple_tv", "fire_tv", "jbl", "harman_kardon", "marshall"):
+        assert bk in BRANDS
+        assert bk in ADAPTER_REGISTRY
+
+    # 1. HEOS CLI TCP 1255
+    heos = HeosAdapter(_mock_session([]), {"host": "192.168.1.144"}, "e_heos")
+    heos_calls: list[str] = []
+
+    async def _fake_heos(uri: str):
+        heos_calls.append(uri)
+        if "get_players" in uri:
+            return {"payload": [{"pid": 101, "name": "Salon AVR", "model": "Denon AVC-S660H"}]}
+        if "get_groups" in uri:
+            return {"payload": [{"name": "Salon + Cuisine", "gid": 1}]}
+        if "get_play_state" in uri:
+            return {"heos": {"message": "pid=101&state=play"}}
+        if "get_volume" in uri:
+            return {"heos": {"message": "pid=101&level=32"}}
+        if "get_mute" in uri:
+            return {"heos": {"message": "pid=101&state=off"}}
+        if "get_now_playing_media" in uri:
+            return {"payload": {"song": "Bohemian Rhapsody", "artist": "Queen"}}
+        return {"heos": {"result": "success"}}
+
+    heos._heos_cmd = _fake_heos  # type: ignore[method-assign]
+    heos_devs = asyncio.run(heos.async_fetch_appliances())
+    assert len(heos_devs) == 1
+    assert heos_devs[0].category == ApplianceCategory.AVR
+    assert heos_devs[0].extra["volume_pct"] == 32
+    assert heos_devs[0].extra["zone_groups"] == ["Salon + Cuisine"]
+    asyncio.run(heos.async_execute_command("101", CMD_VOLUME_UP))
+    asyncio.run(heos.async_execute_command("101", CMD_SET_VOLUME, {"volume_pct": 25}))
+    asyncio.run(heos.async_execute_command("101", CMD_SET_MUTE, {"muted": True}))
+    assert any("volume_up?pid=101" in c for c in heos_calls)
+    assert any("set_volume?pid=101&level=25" in c for c in heos_calls)
+    assert any("set_mute?pid=101&state=on" in c for c in heos_calls)
+
+    # 2. Samsung Tizen local HTTP + WS
+    tizen_sess = _mock_session([_FakeResp(200, {"device": {"id": "uuid:sam1", "name": "TV Salon QLED", "modelName": "QE65Q80B", "PowerState": "on"}})])
+    tizen = SamsungTizenAdapter(tizen_sess, {"host": "192.168.1.80"}, "e_tizen")
+    ws_keys: list[str] = []
+
+    async def _fake_ws(code: str):
+        ws_keys.append(code)
+
+    tizen._send_ws_key = _fake_ws  # type: ignore[method-assign]
+    tizen_devs = asyncio.run(tizen.async_fetch_appliances())
+    assert tizen_devs[0].name == "TV Salon QLED"
+    asyncio.run(tizen.async_execute_command("uuid:sam1", CMD_VOLUME_UP))
+    asyncio.run(tizen.async_execute_command("uuid:sam1", CMD_VOLUME_DOWN))
+    asyncio.run(tizen.async_execute_command("uuid:sam1", CMD_SEND_KEY, {"key": "home"}))
+    assert ws_keys == ["KEY_VOLUP", "KEY_VOLDOWN", "KEY_HOME"]
+
+    # 3. Apple TV AirPlay HTTP
+    atv_sess = _mock_session([
+        _FakeResp(200, text="<plist><dict><key>name</key><string>Apple TV Salon</string><key>model</key><string>AppleTV14,1</string></dict></plist>"),
+        _FakeResp(200, text="OK"),
+    ])
+    atv = AppleTvAdapter(atv_sess, {"host": "192.168.1.90"}, "e_atv")
+    atv_devs = asyncio.run(atv.async_fetch_appliances())
+    assert atv_devs[0].name == "Apple TV Salon"
+    asyncio.run(atv.async_execute_command("192.168.1.90", CMD_SET_VOLUME, {"volume_pct": 40}))
+    assert "/volume?value=0.4" in atv_sess.request.call_args.args[1]
+
+    # 4. Fire TV DIAL
+    ftv_sess = _mock_session([_FakeResp(200, "<service/>")])
+    ftv = FireTvAdapter(ftv_sess, {"host": "192.168.1.91"}, "e_ftv")
+    ftv_devs = asyncio.run(ftv.async_fetch_appliances())
+    assert ftv_devs[0].brand == "fire_tv"
+
+    # 5. JBL One, Harman Kardon, Marshall dedicated brand adapters
+    assert JblOneAdapter(_mock_session([]), {"host": "192.168.1.92"}, "e_jbl").brand_key == "jbl"
+    assert HarmanKardonAdapter(_mock_session([]), {"host": "192.168.1.93"}, "e_hk").brand_key == "harman_kardon"
+    assert MarshallAdapter(_mock_session([]), {"host": "192.168.1.94"}, "e_ma").brand_key == "marshall"

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "domolink_electromenager"
 NAME = "DomoLink Électroménager"
-VERSION = "1.5.2"
+VERSION = "1.6.0"
 
 PANEL_URL_PATH = "domolink-electromenager"
 PANEL_TITLE = "Électroménager"
@@ -498,6 +498,76 @@ BRANDS: dict[str, dict[str, object]] = {
         "group": "multimedia",
         "auth_url": "https://www.tcl.com",
         "auth_hint": "Saisissez uniquement l'adresse IP locale de votre TV TCL (protocole local ECP / T-Cast).",
+    },
+    "heos": {
+        "name": "HEOS Multiroom (Denon / Marantz / Polk)",
+        "short": "HEOS",
+        "color": "#1e3a8a",
+        "auth": "local_only",
+        "supports_local": True,
+        "group": "multimedia",
+        "auth_url": "https://www.denon.com",
+        "auth_hint": "Saisissez uniquement l'adresse IP locale d'un appareil HEOS (protocole CLI TCP port 1255, multiroom complet).",
+    },
+    "samsung_tizen": {
+        "name": "Samsung TV Tizen (Local WebSocket)",
+        "short": "Samsung TV",
+        "color": "#1428a0",
+        "auth": "local_or_token",
+        "supports_local": True,
+        "group": "multimedia",
+        "auth_url": "https://www.samsung.com",
+        "auth_hint": "Saisissez l'IP locale de votre TV Samsung (port 8001/8002, contrôle 100 % local sans SmartThings Cloud).",
+    },
+    "apple_tv": {
+        "name": "Apple TV / HomePod (AirPlay)",
+        "short": "Apple TV",
+        "color": "#111827",
+        "auth": "local_only",
+        "supports_local": True,
+        "group": "multimedia",
+        "auth_url": "https://www.apple.com/apple-tv-4k/",
+        "auth_hint": "Saisissez l'adresse IP locale de votre Apple TV ou HomePod (AirPlay local port 7000).",
+    },
+    "fire_tv": {
+        "name": "Amazon Fire TV (DIAL / ADB)",
+        "short": "Fire TV",
+        "color": "#f97316",
+        "auth": "local_only",
+        "supports_local": True,
+        "group": "multimedia",
+        "auth_url": "https://www.amazon.fr",
+        "auth_hint": "Saisissez l'adresse IP locale de votre Amazon Fire TV Stick / Cube (DIAL 8008 / ADB 5555).",
+    },
+    "jbl": {
+        "name": "JBL One (Bar / Authentics / Charge Wi-Fi)",
+        "short": "JBL One",
+        "color": "#ea580c",
+        "auth": "local_only",
+        "supports_local": True,
+        "group": "multimedia",
+        "auth_url": "https://www.jbl.com",
+        "auth_hint": "Saisissez l'adresse IP locale de votre enceinte ou barre de son JBL One.",
+    },
+    "harman_kardon": {
+        "name": "Harman Kardon One / Citation",
+        "short": "Harman Kardon",
+        "color": "#334155",
+        "auth": "local_only",
+        "supports_local": True,
+        "group": "multimedia",
+        "auth_url": "https://www.harmankardon.com",
+        "auth_hint": "Saisissez l'adresse IP locale de votre enceinte Harman Kardon One / Citation.",
+    },
+    "marshall": {
+        "name": "Marshall Wi-Fi (Stanmore / Acton / Woburn)",
+        "short": "Marshall",
+        "color": "#78350f",
+        "auth": "local_only",
+        "supports_local": True,
+        "group": "multimedia",
+        "auth_url": "https://www.marshall.com",
+        "auth_hint": "Saisissez l'adresse IP locale de votre enceinte Marshall Wi-Fi.",
     },
 }
 
