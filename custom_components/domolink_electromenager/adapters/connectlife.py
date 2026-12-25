@@ -185,6 +185,8 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
                 headers=headers if headers is not None else self._headers(),
             ) as resp:
                 if resp.status in (401, 403):
+                    # Jeton expiré : l'oublier pour forcer une nouvelle connexion
+                    self.config[CONF_TOKEN] = ""
                     raise AdapterAuthError(
                         f"ConnectLife authentication failed (HTTP {resp.status})"
                     )
@@ -304,6 +306,7 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
                 error_code = gateway_resp.get("errorCode")
                 error_desc = gateway_resp.get("errorDesc") or "Unknown gateway error"
                 if error_code == GATEWAY_INVALID_ACCESS_TOKEN:
+                    self.config[CONF_TOKEN] = ""
                     raise AdapterAuthError(
                         f"ConnectLife gateway token rejected: {error_desc}"
                     )

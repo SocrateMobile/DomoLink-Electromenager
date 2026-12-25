@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+import json
+import time
+from typing import Any, Callable, Coroutine
 
 import aiohttp
 
@@ -109,6 +111,9 @@ _OP_STATE_MAP: dict[str, str] = {
 }
 
 
+_STATIC_CACHE_TTL = 3600.0  # 1 hour cache for available programs & settings
+
+
 class HomeConnectAdapter(BaseApplianceAdapter):
     """Adapter for Bosch / Siemens / Neff / Gaggenau Home Connect cloud & local API."""
 
@@ -120,6 +125,10 @@ class HomeConnectAdapter(BaseApplianceAdapter):
         super().__init__(*args, **kwargs)
         self._program_maps: dict[str, dict[str, str]] = {}
         self._device_categories: dict[str, ApplianceCategory] = {}
+        self._avail_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._settings_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._last_devices: list[ApplianceDevice] = []
+        self._rate_limited_until: float = 0.0
 
     def _base_url(self) -> str:
         if self.config.get(CONF_USE_LOCAL) and self.config.get(CONF_HOST):
@@ -166,6 +175,16 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                 if resp.status in (401, 403):
                     raise AdapterAuthError(
                         f"Home Connect authentication failed (HTTP {resp.status})"
+                    )
+                if resp.status == 429:
+                    retry_after = 600
+                    try:
+                        retry_after = max(60, int(resp.headers.get("Retry-After", "600")))
+                    except (ValueError, TypeError):
+                        pass
+                    self._rate_limited_until = time.monotonic() + retry_after
+                    raise AdapterConnectionError(
+                        f"Home Connect rate limit (HTTP 429), retry after {retry_after}s"
                     )
                 if allow_404 and resp.status == 404:
                     return {}
@@ -259,28 +278,59 @@ class HomeConnectAdapter(BaseApplianceAdapter):
         return None
 
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
-        data = await self._request("GET", "/homeappliances")
+        now = time.monotonic()
+        if now < self._rate_limited_until and self._last_devices:
+            return list(self._last_devices)
+
+        try:
+            data = await self._request("GET", "/homeappliances")
+        except AdapterConnectionError:
+            if time.monotonic() < self._rate_limited_until and self._last_devices:
+                return list(self._last_devices)
+            raise
+
         raw_appliances = data.get("data", {}).get("homeappliances", [])
         devices: list[ApplianceDevice] = []
         for raw in raw_appliances:
             ha_id = str(raw.get("haId", ""))
             if not ha_id:
                 continue
+            connected = bool(raw.get("connected", True))
+            if not connected:
+                devices.append(self.normalize_appliance(raw))
+                continue
+
             status_resp = await self._request(
                 "GET", f"/homeappliances/{ha_id}/status", allow_404=True
             )
             prog_resp = await self._request(
                 "GET", f"/homeappliances/{ha_id}/programs/active", allow_404=True
             )
-            avail_resp = await self._request(
-                "GET", f"/homeappliances/{ha_id}/programs/available", allow_404=True
-            )
-            selected_resp = await self._request(
-                "GET", f"/homeappliances/{ha_id}/programs/selected", allow_404=True
-            )
-            settings_resp = await self._request(
-                "GET", f"/homeappliances/{ha_id}/settings", allow_404=True
-            )
+            # Only fetch selected program when no active program is running
+            selected_resp: dict[str, Any] = {}
+            if not prog_resp.get("data"):
+                selected_resp = await self._request(
+                    "GET", f"/homeappliances/{ha_id}/programs/selected", allow_404=True
+                )
+
+            cached_avail = self._avail_cache.get(ha_id)
+            if cached_avail and (now - cached_avail[0]) < _STATIC_CACHE_TTL:
+                avail_resp = cached_avail[1]
+            else:
+                avail_resp = await self._request(
+                    "GET", f"/homeappliances/{ha_id}/programs/available", allow_404=True
+                )
+                self._avail_cache[ha_id] = (now, avail_resp)
+
+            cached_settings = self._settings_cache.get(ha_id)
+            if cached_settings and (now - cached_settings[0]) < _STATIC_CACHE_TTL:
+                settings_resp = cached_settings[1]
+            else:
+                settings_resp = await self._request(
+                    "GET", f"/homeappliances/{ha_id}/settings", allow_404=True
+                )
+                self._settings_cache[ha_id] = (now, settings_resp)
+
             avail_data = avail_resp.get("data", {})
             avail_progs = avail_data.get("programs") if isinstance(avail_data, dict) else None
             devices.append(
@@ -293,7 +343,45 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                     selected_program=selected_resp.get("data", {}),
                 )
             )
+        self._last_devices = list(devices)
         return devices
+
+    async def async_listen_push(
+        self,
+        callback: Callable[[dict[str, Any]], Coroutine[Any, Any, None]],
+    ) -> None:
+        """Listen to Home Connect Server-Sent Events (SSE) to minimize REST polling."""
+        token = self.config.get(CONF_TOKEN)
+        if not token or self.config.get(CONF_USE_LOCAL):
+            return
+        url = f"{self._base_url()}/homeappliances/events"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "text/event-stream",
+        }
+        try:
+            async with self.session.get(url, headers=headers) as resp:
+                if resp.status != 200:
+                    return
+                event_type = ""
+                async for raw_line in resp.content:
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if line.startswith("event:"):
+                        event_type = line[6:].strip().upper()
+                    elif line.startswith("data:") and event_type in (
+                        "STATUS",
+                        "NOTIFY",
+                        "CONNECTED",
+                        "DISCONNECTED",
+                    ):
+                        try:
+                            payload = json.loads(line[5:].strip())
+                            if isinstance(payload, dict):
+                                await callback(payload)
+                        except ValueError:
+                            continue
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            return
 
     def normalize_appliance(
         self,

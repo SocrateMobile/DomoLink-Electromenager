@@ -26,6 +26,11 @@ from .models import ApplianceDevice
 
 _LOGGER = logging.getLogger(__name__)
 
+# Per-brand default poll intervals (seconds) to respect strict cloud rate limits
+BRAND_DEFAULT_POLL_INTERVAL: dict[str, int] = {
+    "home_connect": 300,  # Home Connect enforces 1,000 REST requests/day
+}
+
 
 def _build_adapter(
     brand: str,
@@ -50,10 +55,13 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
     ) -> None:
         self.entry = entry
         self.brand: str = str(entry.data.get(CONF_BRAND, ""))
+        brand_default_poll = BRAND_DEFAULT_POLL_INTERVAL.get(
+            self.brand, DEFAULT_POLL_INTERVAL
+        )
         poll_interval = int(
             entry.options.get(
                 CONF_POLL_INTERVAL,
-                entry.data.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL),
+                entry.data.get(CONF_POLL_INTERVAL, brand_default_poll),
             )
         )
         super().__init__(

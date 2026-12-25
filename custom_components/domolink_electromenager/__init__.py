@@ -12,6 +12,7 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 
 from .const import (
     BRANDS,
@@ -24,6 +25,7 @@ from .const import (
     PANEL_URL_PATH,
 )
 from .coordinator import DomoLinkElectroCoordinator
+from .entity import build_hub_device_info
 from .models import ApplianceRegistry
 
 _LOGGER = logging.getLogger(__name__)
@@ -216,6 +218,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     registry.register_coordinator(entry.entry_id, coordinator)
     _async_register_ws_commands(hass)
     await async_sync_sidebar_panel(hass, registry.any_sidebar_enabled())
+
+    # HA 2027.8+: create hub device first to pass via_device_id instead of deprecated via_device
+    if hasattr(dr, "async_get"):
+        try:
+            dev_reg = dr.async_get(hass)
+            if dev_reg is not None and hasattr(dev_reg, "async_get_or_create"):
+                hub = dev_reg.async_get_or_create(
+                    config_entry_id=entry.entry_id, **build_hub_device_info(coordinator)
+                )
+                if getattr(hub, "id", None):
+                    coordinator.hub_device_id = hub.id
+        except Exception:  # pragma: no cover - defensive for minimal mocks
+            pass
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 

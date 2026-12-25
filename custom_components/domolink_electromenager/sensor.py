@@ -13,7 +13,6 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
-    CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
     PERCENTAGE,
     EntityCategory,
     UnitOfEnergy,
@@ -22,6 +21,12 @@ from homeassistant.const import (
     UnitOfTime,
     UnitOfVolume,
 )
+try:
+    from homeassistant.const import UnitOfDensity
+
+    _UNIT_UG_M3 = UnitOfDensity.MICROGRAMS_PER_CUBIC_METER
+except ImportError:  # pragma: no cover - older HA fallback
+    from homeassistant.const import CONCENTRATION_MICROGRAMS_PER_CUBIC_METER as _UNIT_UG_M3
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -147,7 +152,7 @@ SENSOR_DESCRIPTIONS: tuple[DomoLinkSensorDescription, ...] = (
         key="pm25",
         name="PM2.5",
         device_class=SensorDeviceClass.PM25,
-        native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+        native_unit_of_measurement=_UNIT_UG_M3,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda d: (
             d.extra.get("pm25")

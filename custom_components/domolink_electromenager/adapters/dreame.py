@@ -191,6 +191,8 @@ class DreameAdapter(BaseApplianceAdapter):
                 method, url, headers=self._headers(), json=json_body
             ) as resp:
                 if resp.status in (401, 403):
+                    # Jeton expiré : l'oublier pour forcer une nouvelle connexion
+                    self._token = None
                     raise AdapterAuthError(
                         f"Dreame authentication failed ({resp.status})"
                     )

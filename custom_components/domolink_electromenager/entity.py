@@ -26,14 +26,19 @@ def build_appliance_device_info(
     appliance: ApplianceDevice,
 ) -> DeviceInfo:
     """Return DeviceInfo for an individual appliance."""
-    return DeviceInfo(
+    info = DeviceInfo(
         identifiers={(DOMAIN, appliance.uid)},
         name=appliance.name,
         manufacturer=appliance.brand_display,
         model=appliance.model,
-        via_device=(DOMAIN, coordinator.entry.entry_id),
         suggested_area=appliance.room,
     )
+    hub_device_id = getattr(coordinator, "hub_device_id", None)
+    if hub_device_id:
+        info["via_device_id"] = hub_device_id
+    else:  # fallback for older Home Assistant versions
+        info["via_device"] = (DOMAIN, coordinator.entry.entry_id)
+    return info
 
 
 class DomoLinkElectroEntity(CoordinatorEntity[DomoLinkElectroCoordinator]):

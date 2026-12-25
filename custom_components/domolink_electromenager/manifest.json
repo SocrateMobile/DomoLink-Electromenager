@@ -9,7 +9,7 @@
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/SocrateMobile/DomoLink-Electromenager/issues",
   "requirements": [],
-  "version": "1.4.0",
+  "version": "1.4.1",
   "zeroconf": [
     {"type": "_homeconnect._tcp.local."},
     {"type": "_mieleathome._tcp.local."},
