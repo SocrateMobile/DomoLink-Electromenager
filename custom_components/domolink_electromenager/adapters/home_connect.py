@@ -346,6 +346,57 @@ class HomeConnectAdapter(BaseApplianceAdapter):
         self._last_devices = list(devices)
         return devices
 
+    async def async_start_push_listener(
+        self,
+        callback: Callable[[ApplianceDevice], None],
+    ) -> None:
+        """Start Home Connect SSE push listener (matches BaseApplianceAdapter interface)."""
+        token = self.config.get(CONF_TOKEN)
+        if not token or self.config.get(CONF_USE_LOCAL):
+            return
+
+        async def _on_event(payload: dict[str, Any]) -> None:
+            ha_id = str(payload.get("haId") or "")
+            items = payload.get("items") or []
+            if not ha_id or not isinstance(items, list):
+                return
+            by_id = {d.native_id: d for d in self._last_devices}
+            dev = by_id.get(ha_id)
+            if dev is None:
+                return
+            changed = False
+            for item in items:
+                key = str(item.get("key") or "")
+                val = item.get("value")
+                if key == "BSH.Common.Status.OperationState" and val is not None:
+                    dev.state = _OP_STATE_MAP.get(str(val), self.normalize_state(str(val)))
+                    changed = True
+                elif key == "BSH.Common.Status.DoorState" and val is not None:
+                    dev.door_open = str(val).endswith("Open")
+                    changed = True
+                elif key == "BSH.Common.Option.RemainingProgramTime" and isinstance(val, (int, float)):
+                    dev.remaining_seconds = int(val)
+                    changed = True
+                elif key == "BSH.Common.Option.ProgramProgress" and isinstance(val, (int, float)):
+                    dev.progress_pct = int(val)
+                    changed = True
+                elif key == "BSH.Common.Setting.PowerState" and val is not None:
+                    dev.is_on = str(val).endswith(".On")
+                    changed = True
+            if changed:
+                callback(dev)
+
+        backoff = 5
+        while True:
+            try:
+                await self.async_listen_push(_on_event)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                pass
+            await asyncio.sleep(backoff)
+            backoff = min(300, backoff * 2)
+
     async def async_listen_push(
         self,
         callback: Callable[[dict[str, Any]], Coroutine[Any, Any, None]],

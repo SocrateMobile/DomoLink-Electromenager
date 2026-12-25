@@ -342,12 +342,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if hasattr(dr, "async_get"):
         try:
             dev_reg = dr.async_get(hass)
-            if dev_reg is not None and hasattr(dev_reg, "async_get_or_create"):
+            if dev_reg is not None:
                 hub_info = build_hub_device_info(coordinator)
-                hub_kwargs = hub_info.as_dict() if hasattr(hub_info, "as_dict") else dict(hub_info)
-                hub = dev_reg.async_get_or_create(
-                    config_entry_id=entry.entry_id, **hub_kwargs
-                )
+                if hasattr(dev_reg, "async_get_or_create_from_info"):
+                    hub = dev_reg.async_get_or_create_from_info(
+                        config_entry_id=entry.entry_id, device_info=hub_info
+                    )
+                elif hasattr(dev_reg, "async_get_or_create"):
+                    hub_kwargs = hub_info.as_dict() if hasattr(hub_info, "as_dict") else dict(hub_info)
+                    hub = dev_reg.async_get_or_create(
+                        config_entry_id=entry.entry_id, **hub_kwargs
+                    )
+                else:
+                    hub = None
                 if getattr(hub, "id", None):
                     coordinator.hub_device_id = hub.id
         except Exception:  # pragma: no cover - defensive for minimal mocks

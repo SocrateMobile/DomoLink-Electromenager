@@ -1054,7 +1054,7 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
           flex-shrink: 0;
         }
         .brand-badge {
-          font-size: 0.69rem;
+          font-size: 0.75rem;
           font-weight: 700;
           padding: 3px 8px;
           border-radius: 6px;
@@ -1062,7 +1062,7 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
           letter-spacing: 0.02em;
         }
         .conn-pill {
-          font-size: 0.67rem;
+          font-size: 0.75rem;
           font-weight: 700;
           padding: 2px 7px;
           border-radius: 999px;
@@ -1145,11 +1145,17 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         .warn-badge {
           background: rgba(251, 191, 36, 0.18);
           color: #fcd34d;
-          border: 1px solid rgba(251, 191, 36, 0.35);
-          padding: 2px 7px;
+          border: 1px solid rgba(251, 191, 36, 0.45);
+          padding: 3px 9px;
           border-radius: 999px;
-          font-size: 0.71rem;
+          font-size: 0.75rem;
           font-weight: 700;
+          cursor: pointer;
+          transition: background 0.15s ease, transform 0.15s ease;
+        }
+        .warn-badge:hover {
+          background: rgba(251, 191, 36, 0.32);
+          transform: translateY(-1px);
         }
         .quick-actions {
           display: flex;
@@ -1528,8 +1534,21 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     const conn = CONNECTION_LABELS[app.connection_mode] || CONNECTION_LABELS.cloud_rest;
     const isRunningOrDelayed = ACTIVE_STATES.has(app.state);
     const countdownSec = app.state === "delayed" ? app.delay_start_seconds : app.remaining_seconds;
-    const hasWarn = (app.alerts && app.alerts.length > 0) ||
-      (app.consumables && app.consumables.some((c) => c.remaining_pct <= 25));
+    const alertMessages = [];
+    if (app.alerts && app.alerts.length > 0) {
+      app.alerts.forEach((al) => {
+        alertMessages.push(al.message || al.code || "Alerte active");
+      });
+    }
+    if (app.consumables && app.consumables.length > 0) {
+      app.consumables
+        .filter((c) => c.remaining_pct <= 25)
+        .forEach((c) => {
+          alertMessages.push(`${c.label} bas (${c.remaining_pct}%)`);
+        });
+    }
+    const hasWarn = alertMessages.length > 0;
+    const warnTooltip = alertMessages.join(" • ");
 
     const snippets = [];
     if (app.current_temp !== null && app.current_temp !== undefined) {
@@ -1624,7 +1643,7 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         <div class="card-footer">
           <div class="metrics-snippet">
             ${snippets.map((s) => `<span>${esc(s)}</span>`).join("")}
-            ${hasWarn ? `<span class="warn-badge">⚠️ Attention</span>` : ""}
+            ${hasWarn ? `<button type="button" class="warn-badge btn-open-alerts" data-uid="${esc(app.uid)}" title="${esc(warnTooltip)}">⚠️ Attention${app.alerts?.length ? ` (${app.alerts.length})` : ""}</button>` : ""}
           </div>
           <div class="quick-actions">${quickBtnHtml}</div>
         </div>
@@ -2171,6 +2190,15 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         e.stopPropagation();
         const app = byUid.get(btn.dataset.uid);
         this.sendCommand(app, "set_mute", { muted: btn.dataset.muted === "true" });
+      });
+    });
+
+    root.querySelectorAll(".btn-open-alerts").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this._selectedUid = btn.dataset.uid;
+        this._modalTab = "energy";
+        this.render();
       });
     });
 

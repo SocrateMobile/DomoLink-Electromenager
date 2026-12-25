@@ -573,10 +573,39 @@ class MieleAdapter(BaseApplianceAdapter):
             )
 
         alerts: list[ApplianceAlert] = []
+        status_loc = str(status_block.get("value_localized") or "").strip()
+        phase_loc = str(program_phase or "").strip()
+        low_consumables = [c.label for c in consumables if c.remaining_pct <= 25]
+        info_reasons: list[str] = []
+        if state_block.get("signalDoor") is True:
+            info_reasons.append("Porte ouverte")
+        if low_consumables:
+            info_reasons.append(f"Niveau bas : {', '.join(low_consumables)}")
+        if state_block.get("dryingStep", {}).get("value_localized"):
+            pass
+        for raw_msg_key in ("infoText", "failureText", "message", "hint"):
+            msg_val = state_block.get(raw_msg_key)
+            if isinstance(msg_val, dict):
+                msg_val = msg_val.get("value_localized") or msg_val.get("value_raw")
+            if msg_val:
+                info_reasons.append(str(msg_val))
+        if not info_reasons:
+            if phase_loc:
+                info_reasons.append(f"Phase : {phase_loc}")
+            elif status_loc:
+                info_reasons.append(f"Statut : {status_loc}")
+            info_reasons.append(
+                "Vérifiez l'écran de l'appareil (ex. filtre, bac, TwinDos, sel ou fin de cycle)"
+            )
+        detail_suffix = " — ".join(info_reasons)
         if state_block.get("signalFailure"):
-            alerts.append(self.build_alert("miele_failure", "critical", "Défaut appareil Miele"))
+            alerts.append(
+                self.build_alert("miele_failure", "critical", f"Défaut Miele : {detail_suffix}")
+            )
         if state_block.get("signalInfo"):
-            alerts.append(self.build_alert("miele_info", "info", "Information appareil Miele"))
+            alerts.append(
+                self.build_alert("miele_info", "info", f"Information Miele : {detail_suffix}")
+            )
 
         light_val = state_block.get("light")
         is_on = status_raw not in (1, 2) if isinstance(status_raw, int) else None

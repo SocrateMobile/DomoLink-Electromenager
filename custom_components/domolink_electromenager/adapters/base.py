@@ -109,7 +109,7 @@ class BaseApplianceAdapter(ABC):
             "done": "finished",
             "complete": "finished",
             "docked": "docked",
-            "returning": "docked",
+            "returning": "running",
             "charging": "charging",
             "error": "error",
             "fault": "error",
@@ -127,10 +127,10 @@ class BaseApplianceAdapter(ABC):
         if not raw_type:
             return ApplianceCategory.OTHER
         val = raw_type.lower()
-        if any(k in val for k in ("washer", "dryer", "laundry", "styler", "shoedresser", "washtower", "wm", "td", "wd")):
-            return ApplianceCategory.LAUNDRY
         if any(k in val for k in ("dishwasher", "dish", "dw")):
             return ApplianceCategory.DISHWASHER
+        if any(k in val for k in ("washer", "dryer", "laundry", "styler", "shoedresser", "washtower", "wm", "td", "wd")):
+            return ApplianceCategory.LAUNDRY
         if any(k in val for k in ("oven", "hob", "cooktop", "hood", "microwave", "airfryer", "thermomix", "cook", "range", "ov", "ih", "ho", "mw")):
             return ApplianceCategory.COOKING
         if any(k in val for k in ("fridge", "freezer", "refrigerator", "wine", "biofresh", "ref", "wc")):

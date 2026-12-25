@@ -28,7 +28,7 @@ _LOGGER = logging.getLogger(__name__)
 
 # Per-brand default poll intervals (seconds) to respect strict cloud rate limits
 BRAND_DEFAULT_POLL_INTERVAL: dict[str, int] = {
-    "home_connect": 300,  # Home Connect enforces 1,000 REST requests/day
+    "home_connect": 900,  # Home Connect enforces 1,000 REST requests/day (SSE handles real-time)
 }
 
 
