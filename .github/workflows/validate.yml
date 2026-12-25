@@ -30,7 +30,7 @@ jobs:
 
       - name: Run unit tests
         run: |
-          pip install pytest pytest-asyncio aiohttp voluptuous
+          pip install pytest pytest-asyncio aiohttp voluptuous cryptography
           pytest tests/ -q
 
   hassfest:
