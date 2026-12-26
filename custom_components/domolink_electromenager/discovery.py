@@ -39,6 +39,30 @@ MDNS_SERVICE_BRAND_MAP: dict[str, tuple[str, int, str]] = {
     "_sues800device._tcp.local.": ("klipsch", 80, "Klipsch Connect"),
     "_eva-mesh._tcp.local.": ("bowers_wilkins", 80, "Bowers & Wilkins Formation"),
     "_bangolufsen._tcp.local.": ("bang_olufsen", 80, "Bang & Olufsen Mozart"),
+    "_spotify-connect._tcp.local.": ("spotify", 80, "Spotify Connect"),
+    "_xbmc-jsonrpc-h._tcp.local.": ("kodi", 8080, "Kodi (JSON-RPC)"),
+    "_raop._tcp.local.": ("apple_tv", 7000, "AirPlay Audio / HomePod"),
+    "_pjlink._tcp.local.": ("pjlink", 4352, "Vidéoprojecteur PJLink"),
+}
+
+_HA_DOMAIN_TO_BRAND: dict[str, tuple[str, int]] = {
+    "denonavr": ("denon", 8080),
+    "heos": ("heos", 1255),
+    "onkyo": ("onkyo", 60128),
+    "sonos": ("sonos", 1400),
+    "cast": ("google_cast", 8008),
+    "webostv": ("lg_webos", 3000),
+    "samsungtv": ("samsung_tizen", 8001),
+    "braviatv": ("sony_bravia", 80),
+    "yamaha_musiccast": ("yamaha", 80),
+    "kodi": ("kodi", 8080),
+    "apple_tv": ("apple_tv", 7000),
+    "roku": ("roku", 8060),
+    "philips_js": ("philips_tv", 1925),
+    "panasonic_viera": ("panasonic_tv", 55000),
+    "bose": ("bose", 8090),
+    "bluos": ("bluos", 11000),
+    "kef": ("kef", 80),
 }
 
 
@@ -61,10 +85,10 @@ class DiscoveredAppliance:
 def infer_brand_from_zeroconf(service_type: str, name: str = "", properties: dict[str, Any] | None = None) -> str | None:
     """Infer brand_key from Zeroconf service type and TXT properties."""
     stype = service_type.lower()
-    if stype in MDNS_SERVICE_BRAND_MAP:
-        return MDNS_SERVICE_BRAND_MAP[stype][0]
-
     haystack = f"{stype} {name} {properties or ''}".lower()
+    # For generic multi-vendor services (Spotify Connect, AirPlay), prefer specific brand token first
+    if stype in MDNS_SERVICE_BRAND_MAP and stype not in ("_spotify-connect._tcp.local.", "_raop._tcp.local."):
+        return MDNS_SERVICE_BRAND_MAP[stype][0]
     for token, brand in (
         ("homeconnect", "home_connect"),
         ("miele", "miele"),
@@ -131,6 +155,8 @@ def infer_brand_from_zeroconf(service_type: str, name: str = "", properties: dic
     ):
         if token in haystack:
             return brand
+    if stype in MDNS_SERVICE_BRAND_MAP:
+        return MDNS_SERVICE_BRAND_MAP[stype][0]
     return None
 
 
@@ -329,12 +355,44 @@ async def _probe_onkyo_eiscp_udp(timeout: float = 1.0) -> list[DiscoveredApplian
         return []
 
 
-async def _probe_ssdp_udp(timeout: float = 1.2) -> list[DiscoveredAppliance]:
-    """Send UPnP/SSDP M-SEARCH multicast (239.255.255.250:1900) for Denon/Marantz/HEOS/Sonos/TVs."""
+def _infer_brand_from_text(text: str, loc_port: int = 0) -> tuple[str, int, str] | None:
+    """Infer (brand_key, default_port, label) from SSDP headers or device XML."""
+    low = text.lower()
+    if any(k in low for k in ("denon", "marantz", "aiosdevice", "act-denon")):
+        return ("denon", 8080 if loc_port in (8080, 60006) else (loc_port or 80), "Denon / Marantz AVR")
+    if "sonos" in low:
+        return ("sonos", 1400, "Sonos")
+    if "roku" in low:
+        return ("roku", 8060, "Roku / TCL")
+    if "webos" in low or "lg electronics" in low or "lge" in low:
+        return ("lg_webos", 3000, "LG webOS TV")
+    if "samsung" in low and any(k in low for k in ("tizen", "mediarenderer", "dmr", "tv")):
+        return ("samsung_tizen", 8001, "Samsung TV")
+    if "sony" in low and any(k in low for k in ("bravia", "mediarenderer", "scalar")):
+        return ("sony_bravia", 80, "Sony BRAVIA")
+    if "yamaha" in low:
+        return ("yamaha", 80, "Yamaha MusicCast")
+    if "panasonic" in low or "viera" in low:
+        return ("panasonic_tv", 55000, "Panasonic Viera TV")
+    if "philips" in low and any(k in low for k in ("tv", "jointspace", "tpvision")):
+        return ("philips_tv", 1925, "Philips TV")
+    if "kodi" in low or "xbmc" in low:
+        return ("kodi", 8080, "Kodi")
+    if "kef" in low:
+        return ("kef", 80, "KEF Connect")
+    if "bose" in low:
+        return ("bose", 8090, "Bose")
+    return None
 
-    def _run_ssdp() -> list[DiscoveredAppliance]:
+
+async def _probe_ssdp_udp(hass: HomeAssistant, timeout: float = 1.2) -> list[DiscoveredAppliance]:
+    """Send UPnP/SSDP M-SEARCH multicast and enrich results from LOCATION XML."""
+
+    def _run_ssdp() -> tuple[list[DiscoveredAppliance], list[tuple[str, str, int]]]:
         results: list[DiscoveredAppliance] = []
-        seen: set[tuple[str, str]] = set()
+        locations: list[tuple[str, str, int]] = []
+        seen_hosts: set[tuple[str, str]] = set()
+        seen_locs: set[str] = set()
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.settimeout(timeout)
@@ -360,69 +418,136 @@ async def _probe_ssdp_udp(timeout: float = 1.2) -> list[DiscoveredAppliance]:
                     break
                 host = addr[0]
                 text = data.decode("utf-8", errors="ignore")
-                low = text.lower()
-                loc_m = re.search(r"location:\s*http://[^/:]+:(\d+)", low)
-                loc_port = int(loc_m.group(1)) if loc_m else 0
+                loc_url_m = re.search(r"location:\s*(https?://[^\r\n]+)", text, re.IGNORECASE)
+                loc_url = loc_url_m.group(1).strip() if loc_url_m else ""
+                loc_port_m = re.search(r"https?://[^/:]+:(\d+)", loc_url)
+                loc_port = int(loc_port_m.group(1)) if loc_port_m else 0
 
-                brand: str | None = None
-                port = 80
-                label = ""
-                if any(k in low for k in ("denon", "marantz", "aiosdevice", "act-denon")):
-                    brand = "denon"
-                    port = 8080 if loc_port in (8080, 60006) else (loc_port or 80)
-                    label = "Denon / Marantz AVR"
-                elif "sonos" in low:
-                    brand, port, label = "sonos", 1400, "Sonos"
-                elif "roku" in low:
-                    brand, port, label = "roku", 8060, "Roku / TCL"
-                elif "webos" in low or "lge" in low:
-                    brand, port, label = "lg_webos", 3000, "LG webOS TV"
-                elif "samsung" in low and ("tizen" in low or "mediarenderer" in low or "dmr" in low):
-                    brand, port, label = "samsung_tizen", 8001, "Samsung TV"
-                elif "sony" in low and "bravia" in low:
-                    brand, port, label = "sony_bravia", 80, "Sony BRAVIA"
-                elif "yamaha" in low:
-                    brand, port, label = "yamaha", 80, "Yamaha MusicCast"
+                if loc_url and loc_url not in seen_locs and len(locations) < 12:
+                    seen_locs.add(loc_url)
+                    locations.append((host, loc_url, loc_port))
 
-                if brand and (brand, host) not in seen:
-                    seen.add((brand, host))
-                    results.append(
-                        DiscoveredAppliance(
-                            brand=brand,
-                            host=host,
-                            port=port,
-                            name=f"{label} ({host})",
-                            service_type="ssdp:1900",
+                inferred = _infer_brand_from_text(text, loc_port)
+                if inferred:
+                    brand, port, label = inferred
+                    if (brand, host) not in seen_hosts:
+                        seen_hosts.add((brand, host))
+                        results.append(
+                            DiscoveredAppliance(
+                                brand=brand,
+                                host=host,
+                                port=port,
+                                name=f"{label} ({host})",
+                                service_type="ssdp:1900",
+                            )
                         )
-                    )
         except OSError:
             pass
         finally:
             sock.close()
-        return results
+        return results, locations
 
     try:
-        return await asyncio.to_thread(_run_ssdp)
+        results, locations = await asyncio.to_thread(_run_ssdp)
     except Exception as err:  # pragma: no cover - defensive
         _LOGGER.debug("SSDP UDP probe error: %s", err)
         return []
+
+    # Enrich with exact friendlyName / manufacturer / modelName from LOCATION XML
+    if locations:
+        try:
+            import aiohttp
+            from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+            session = async_get_clientsession(hass)
+
+            async def _fetch_loc(host: str, url: str, loc_port: int) -> DiscoveredAppliance | None:
+                try:
+                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=1.0)) as resp:
+                        if resp.status >= 400:
+                            return None
+                        xml = await resp.text()
+                except Exception:
+                    return None
+                inferred = _infer_brand_from_text(xml, loc_port)
+                if not inferred:
+                    return None
+                brand, port, label = inferred
+                fn = re.search(r"<friendlyName>([^<]+)</friendlyName>", xml, re.IGNORECASE)
+                md = re.search(r"<modelName>([^<]+)</modelName>", xml, re.IGNORECASE)
+                name = (fn.group(1).strip() if fn else "") or (md.group(1).strip() if md else f"{label} ({host})")
+                return DiscoveredAppliance(
+                    brand=brand,
+                    host=host,
+                    port=port,
+                    name=name,
+                    service_type="ssdp:xml",
+                )
+
+            enriched = await asyncio.gather(
+                *(_fetch_loc(h, u, p) for h, u, p in locations),
+                return_exceptions=True,
+            )
+            by_key = {(d.brand, d.host): d for d in results}
+            for item in enriched:
+                if isinstance(item, DiscoveredAppliance):
+                    by_key[(item.brand, item.host)] = item
+            results = list(by_key.values())
+        except Exception:
+            pass
+
+    return results
+
+
+def _discover_from_ha_entries(hass: HomeAssistant) -> list[DiscoveredAppliance]:
+    """Read already-known local multimedia devices from Home Assistant config_entries (anti-VLAN/standby)."""
+    found: list[DiscoveredAppliance] = []
+    entries_mgr = getattr(hass, "config_entries", None)
+    if entries_mgr is None or not hasattr(entries_mgr, "async_entries"):
+        return found
+    try:
+        all_entries = entries_mgr.async_entries()
+    except Exception:
+        return found
+    for entry in all_entries:
+        dom = str(getattr(entry, "domain", "")).lower()
+        if dom not in _HA_DOMAIN_TO_BRAND:
+            continue
+        brand, default_port = _HA_DOMAIN_TO_BRAND[dom]
+        data = getattr(entry, "data", None) or {}
+        host = str(data.get("host") or data.get("ip_address") or "").strip()
+        if not host:
+            continue
+        port = int(data.get("port") or default_port)
+        title = str(getattr(entry, "title", "") or f"{brand} ({host})").strip()
+        found.append(
+            DiscoveredAppliance(
+                brand=brand,
+                host=host,
+                port=port,
+                name=title,
+                service_type=f"ha:{dom}",
+            )
+        )
+    return found
 
 
 async def async_discover_local_appliances(
     hass: HomeAssistant, timeout: float = 2.0
 ) -> list[DiscoveredAppliance]:
-    """Run mDNS + UDP + SSDP local discovery and return deduplicated appliances."""
+    """Run mDNS + UDP + SSDP/XML + HA registry discovery and return deduplicated appliances."""
     mdns_res, udp_res, onkyo_res, ssdp_res = await asyncio.gather(
         _browse_mdns(hass, timeout=timeout),
         _probe_irobot_udp(timeout=min(timeout, 1.2)),
         _probe_onkyo_eiscp_udp(timeout=min(timeout, 1.0)),
-        _probe_ssdp_udp(timeout=min(timeout, 1.2)),
+        _probe_ssdp_udp(hass, timeout=min(timeout, 1.2)),
         return_exceptions=True,
     )
+    ha_res = _discover_from_ha_entries(hass)
     combined: list[DiscoveredAppliance] = []
     by_host: dict[str, DiscoveredAppliance] = {}
     # Process native protocol probes first so Onkyo/Denon win over generic Google Cast on same IP
-    for batch in (onkyo_res, ssdp_res, udp_res, mdns_res):
+    for batch in (onkyo_res, ssdp_res, ha_res, udp_res, mdns_res):
         if not isinstance(batch, list):
             continue
         for item in batch:

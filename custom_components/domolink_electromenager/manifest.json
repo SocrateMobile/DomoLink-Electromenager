@@ -9,7 +9,7 @@
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/SocrateMobile/DomoLink-Electromenager/issues",
   "requirements": [],
-  "version": "1.7.5",
+  "version": "1.7.6",
   "zeroconf": [
     {"type": "_homeconnect._tcp.local."},
     {"type": "_mieleathome._tcp.local."},
@@ -33,6 +33,10 @@
     {"type": "_bangolufsen._tcp.local."},
     {"type": "_airplay._tcp.local."},
     {"type": "_companion-link._tcp.local."},
-    {"type": "_samsungmsf._tcp.local."}
+    {"type": "_samsungmsf._tcp.local."},
+    {"type": "_spotify-connect._tcp.local."},
+    {"type": "_xbmc-jsonrpc-h._tcp.local."},
+    {"type": "_raop._tcp.local."},
+    {"type": "_pjlink._tcp.local."}
   ]
 }
