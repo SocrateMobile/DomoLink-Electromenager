@@ -511,9 +511,9 @@ class MieleAdapter(BaseApplianceAdapter):
 
         supported_options: dict[str, list[str]] = {}
         if isinstance(actions_raw, dict):
-            if isinstance(actions_raw.get("modes"), list):
+            if isinstance(actions_raw.get("modes"), list) and actions_raw["modes"]:
                 supported_options["modes"] = [str(m) for m in actions_raw["modes"]]
-            if isinstance(actions_raw.get("ventilationStep"), list):
+            if isinstance(actions_raw.get("ventilationStep"), list) and actions_raw["ventilationStep"]:
                 supported_options["ventilationStep"] = [str(v) for v in actions_raw["ventilationStep"]]
             if actions_raw.get("light"):
                 supported_options["light"] = ["on", "off"]
@@ -634,9 +634,21 @@ class MieleAdapter(BaseApplianceAdapter):
             dryness_level=dryness,
             supports_power=True,
             is_on=is_on,
-            supports_start_pause=True,
-            supports_stop=True,
-            supports_delay_start=True,
+            supports_start_pause=not (
+                isinstance(actions_raw, dict)
+                and not is_on
+                and not actions_raw.get("processAction")
+            ),
+            supports_stop=not (
+                isinstance(actions_raw, dict)
+                and not is_on
+                and not actions_raw.get("processAction")
+            ),
+            supports_delay_start=not (
+                isinstance(actions_raw, dict)
+                and not is_on
+                and not actions_raw.get("startTime")
+            ),
             remote_start_ready=remote_start_ready,
             door_open=state_block.get("signalDoor"),
             supported_programs=supported_programs,

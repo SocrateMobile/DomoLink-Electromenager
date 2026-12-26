@@ -1757,6 +1757,8 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
       } else if (app.category !== "cooking") {
         quickBtnHtml = `<button class="btn btn-sm btn-primary quick-cmd" data-uid="${esc(app.uid)}" data-cmd="start">Démarrer</button>`;
       }
+    } else if (app.supports_power && app.is_on === false && app.category !== "refrigeration") {
+      quickBtnHtml = `<button class="btn btn-sm btn-primary quick-cmd" data-uid="${esc(app.uid)}" data-cmd="power_on">⏻ Allumer</button>`;
     }
 
     return `
@@ -2223,7 +2225,7 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
             </div>
           ` : ""}
 
-          ${Object.entries(options).map(([optKey, optVals]) => {
+          ${Object.entries(options).filter(([, optVals]) => Array.isArray(optVals) && optVals.length > 0).map(([optKey, optVals]) => {
             const rawCurrent = optKey === "spin_speed"
               ? app.spin_speed
               : optKey === "dryness_level"
