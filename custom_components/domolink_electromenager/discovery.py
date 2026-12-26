@@ -154,7 +154,6 @@ def infer_brand_from_zeroconf(service_type: str, name: str = "", properties: dic
         ("androidtv", "google_cast"),
         ("chromecast", "google_cast"),
         ("klipsch", "klipsch"),
-        ("sues800", "klipsch"),
         ("bowers", "bowers_wilkins"),
         ("eva-mesh", "bowers_wilkins"),
         ("hisense", "hisense_tv"),
@@ -163,7 +162,7 @@ def infer_brand_from_zeroconf(service_type: str, name: str = "", properties: dic
     ):
         if token in haystack:
             return brand
-    if stype in MDNS_SERVICE_BRAND_MAP:
+    if stype in MDNS_SERVICE_BRAND_MAP and stype not in _GENERIC_MULTI_VENDOR:
         return MDNS_SERVICE_BRAND_MAP[stype][0]
     return None
 
@@ -554,18 +553,21 @@ async def async_discover_local_appliances(
     ha_res = _discover_from_ha_entries(hass)
     combined: list[DiscoveredAppliance] = []
     by_host: dict[str, DiscoveredAppliance] = {}
+    seen_brand_host: set[tuple[str, str]] = set()
     # Process native protocol probes first so Onkyo/Denon win over generic Google Cast on same IP
     for batch in (onkyo_res, ssdp_res, ha_res, udp_res, mdns_res):
         if not isinstance(batch, list):
             continue
         for item in batch:
+            key = (item.brand, item.host)
+            if key in seen_brand_host:
+                continue
             existing = by_host.get(item.host)
             if existing is not None:
                 # Keep native brand protocol over generic google_cast on the same IP
                 if existing.brand != "google_cast" and item.brand == "google_cast":
                     continue
-                if existing.brand == item.brand:
-                    continue
-            by_host[item.host] = item
+            seen_brand_host.add(key)
+            by_host.setdefault(item.host, item)
             combined.append(item)
     return combined

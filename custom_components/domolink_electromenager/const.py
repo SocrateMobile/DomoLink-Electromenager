@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "domolink_electromenager"
 NAME = "DomoLink Électroménager"
-VERSION = "1.7.10"
+VERSION = "1.7.11"
 
 PANEL_URL_PATH = "domolink-electromenager"
 PANEL_TITLE = "Électroménager"
@@ -518,7 +518,7 @@ BRANDS: dict[str, dict[str, object]] = {
         "name": "Samsung TV Tizen (Local WebSocket)",
         "short": "Samsung TV",
         "color": "#1428a0",
-        "auth": "local_or_token",
+        "auth": "local_only",
         "supports_local": True,
         "group": "multimedia",
         "auth_url": "https://www.samsung.com",
