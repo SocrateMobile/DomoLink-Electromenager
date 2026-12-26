@@ -86,8 +86,16 @@ def infer_brand_from_zeroconf(service_type: str, name: str = "", properties: dic
     """Infer brand_key from Zeroconf service type and TXT properties."""
     stype = service_type.lower()
     haystack = f"{stype} {name} {properties or ''}".lower()
-    # For generic multi-vendor services (Spotify Connect, AirPlay), prefer specific brand token first
-    if stype in MDNS_SERVICE_BRAND_MAP and stype not in ("_spotify-connect._tcp.local.", "_raop._tcp.local."):
+    # For generic multi-vendor services (Spotify Connect, AirPlay, RAOP, Companion Link, Sues800),
+    # never map blindly — inspect device name / TXT properties for an explicit brand token.
+    _GENERIC_MULTI_VENDOR = (
+        "_spotify-connect._tcp.local.",
+        "_raop._tcp.local.",
+        "_airplay._tcp.local.",
+        "_companion-link._tcp.local.",
+        "_sues800device._tcp.local.",
+    )
+    if stype in MDNS_SERVICE_BRAND_MAP and stype not in _GENERIC_MULTI_VENDOR:
         return MDNS_SERVICE_BRAND_MAP[stype][0]
     for token, brand in (
         ("homeconnect", "home_connect"),
@@ -107,8 +115,8 @@ def infer_brand_from_zeroconf(service_type: str, name: str = "", properties: dic
         ("marantz", "denon"),
         ("heos", "heos"),
         ("appletv", "apple_tv"),
+        ("apple tv", "apple_tv"),
         ("homepod", "apple_tv"),
-        ("airplay", "apple_tv"),
         ("firetv", "fire_tv"),
         ("aftv", "fire_tv"),
         ("samsungmsf", "samsung_tizen"),

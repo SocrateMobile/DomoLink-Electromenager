@@ -332,6 +332,11 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
         if self._is_brand_or_host_configured(brand, norm_host):
             return self.async_abort(reason="already_configured")
 
+        # Never spam duplicate Zeroconf discoveries for an IP already configured under another brand
+        for existing in self._async_current_entries():
+            if _normalize_host(existing.data.get(CONF_HOST)) == norm_host:
+                return self.async_abort(reason="already_configured")
+
         self._brand = brand
         self._prefill = {CONF_HOST: norm_host, CONF_USE_LOCAL: True}
         self.context["title_placeholders"] = {
