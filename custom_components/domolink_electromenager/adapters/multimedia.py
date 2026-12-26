@@ -755,6 +755,9 @@ class DenonAdapter(BaseApplianceAdapter):
         self._host = _clean_host(config)
         self._port = int(config.get(CONF_PORT) or 80)
         self._use_appcommand = self._port == 8080
+        self._model_name: str | None = None
+        self._friendly_name: str | None = None
+        self._info_probed: bool = False
 
     def _url(self, path: str, port: int | None = None) -> str:
         return f"http://{self._host}:{port or self._port}{path}"
@@ -794,6 +797,34 @@ class DenonAdapter(BaseApplianceAdapter):
             self._use_appcommand = True
         return None
 
+    async def _ensure_device_info(self) -> None:
+        """Probe Deviceinfo.xml / UPnP description once to get real Denon/Marantz model & friendly name."""
+        if self._info_probed or not self._host:
+            return
+        self._info_probed = True
+        candidates = (
+            self._url("/goform/Deviceinfo.xml", self._port),
+            self._url("/goform/Deviceinfo.xml", 8080 if self._port != 8080 else 80),
+            f"http://{self._host}:60006/upnp/desc/aios_device/aios_device.xml",
+            f"http://{self._host}:8080/description.xml",
+        )
+        for url in candidates:
+            try:
+                async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=2.5)) as resp:
+                    if resp.status >= 400:
+                        continue
+                    info_xml = await resp.text()
+            except Exception:
+                continue
+            model = self._xml_val(info_xml, "ModelName") or self._xml_val(info_xml, "modelName")
+            friendly = self._xml_val(info_xml, "FriendlyName") or self._xml_val(info_xml, "friendlyName")
+            if model and not self._model_name:
+                self._model_name = model.lstrip("*").strip()
+            if friendly and not self._friendly_name:
+                self._friendly_name = friendly.strip()
+            if self._model_name:
+                break
+
     async def _fetch_appcommand_xml(self) -> str:
         body = (
             '<?xml version="1.0" encoding="utf-8"?><tx>'
@@ -802,6 +833,7 @@ class DenonAdapter(BaseApplianceAdapter):
             '<cmd id="3">GetAllZoneVolume</cmd>'
             '<cmd id="4">GetAllZoneMuteStatus</cmd>'
             '<cmd id="5">GetSurroundModeStatus</cmd>'
+            '<cmd id="6">GetFriendlyName</cmd>'
             "</tx>"
         )
         try:
@@ -815,13 +847,19 @@ class DenonAdapter(BaseApplianceAdapter):
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
         if self._use_appcommand:
             xml = await self._fetch_appcommand_xml()
+            await self._ensure_device_info()
             pwr = (self._xml_val(xml, "zone1", "STANDBY") or "STANDBY").upper()
             is_on = pwr == "ON"
             source = self._xml_val(xml, "source", "CBL/SAT")
             mute = self._xml_val(xml, "mute", "off").lower() == "on"
             vol_raw = self._xml_val(xml, "dispvalue", self._xml_val(xml, "MasterVolume", "-40.0"))
             sound_mode = self._xml_val(xml, "surround", "AUTO")
-            friendly = f"Denon / Marantz ({self._host})"
+            friendly = (
+                self._xml_val(xml, "name")
+                or self._friendly_name
+                or self._model_name
+                or f"Denon / Marantz ({self._host})"
+            )
         else:
             try:
                 xml = await self._get_text("/goform/formMainZone_MainZoneXmlStatusLite.xml")
@@ -829,12 +867,18 @@ class DenonAdapter(BaseApplianceAdapter):
                 self._port = 8080
                 self._use_appcommand = True
                 return await self.async_fetch_appliances()
+            await self._ensure_device_info()
             pwr = self._xml_val(xml, "Power", "STANDBY").upper()
             is_on = pwr == "ON"
             source = self._xml_val(xml, "InputFuncSelect", "CBL/SAT")
             mute = self._xml_val(xml, "Mute", "off").lower() == "on"
             vol_raw = self._xml_val(xml, "MasterVolume", "-40.0")
-            friendly = self._xml_val(xml, "FriendlyName") or f"Denon / Marantz ({self._host})"
+            friendly = (
+                self._xml_val(xml, "FriendlyName")
+                or self._friendly_name
+                or self._model_name
+                or f"Denon / Marantz ({self._host})"
+            )
             sound_mode = self._xml_val(xml, "selectSurround", "AUTO")
         try:
             vol_db = float(vol_raw)
@@ -850,7 +894,7 @@ class DenonAdapter(BaseApplianceAdapter):
                 brand=self.brand_key,
                 brand_display=self.display_name,
                 adapter=self.__class__.__name__,
-                model="Denon / Marantz AVR",
+                model=self._model_name or "Denon / Marantz AVR",
                 name=friendly,
                 category=ApplianceCategory.AVR,
                 connection_mode="local",
@@ -1272,6 +1316,9 @@ class DevialetAdapter(BaseApplianceAdapter):
         self._host = _clean_host(config)
         self._port = int(config.get(CONF_PORT) or 80)
         self._use_appcommand = self._port == 8080
+        self._model_name: str | None = None
+        self._friendly_name: str | None = None
+        self._info_probed: bool = False
         self._source_ids: dict[str, str] = {}
 
     def _url(self, path: str) -> str:
@@ -1449,6 +1496,9 @@ class YamahaAdapter(BaseApplianceAdapter):
         self._host = _clean_host(config)
         self._port = int(config.get(CONF_PORT) or 80)
         self._use_appcommand = self._port == 8080
+        self._model_name: str | None = None
+        self._friendly_name: str | None = None
+        self._info_probed: bool = False
         self._max_vol = 161
 
     def _url(self, path: str) -> str:

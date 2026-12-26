@@ -662,3 +662,31 @@ def test_tcl_android_tv_remote_v2():
 
     asyncio.run(_run())
 
+
+def test_denon_deviceinfo_model_and_friendly_name():
+    """Verify DenonAdapter reads real ModelName and FriendlyName from Deviceinfo.xml / AppCommand."""
+    from custom_components.domolink_electromenager.adapters.multimedia import DenonAdapter
+
+    deviceinfo_xml = "<Device_Info><ModelName>*AVR-X2800H</ModelName><FriendlyName>Denon Salon</FriendlyName></Device_Info>"
+    appcmd_xml = (
+        "<rx>"
+        "<cmd id='1'><zone1>ON</zone1></cmd>"
+        "<cmd id='2'><zone1><source>BD</source></zone1></cmd>"
+        "<cmd id='3'><zone1><dispvalue>-35.0</dispvalue></zone1></cmd>"
+        "<cmd id='4'><zone1><mute>off</mute></zone1></cmd>"
+        "<cmd id='5'><surround>DOLBY SURROUND</surround></cmd>"
+        "<cmd id='6'><name>Denon Salon</name></cmd>"
+        "</rx>"
+    )
+    sess = _mock_session([
+        _FakeResp(200, text=appcmd_xml),
+        _FakeResp(200, text=deviceinfo_xml),
+    ])
+    adapter = DenonAdapter(sess, {"host": "192.168.1.150", "port": 8080}, "e_denon")
+    devs = asyncio.run(adapter.async_fetch_appliances())
+    assert len(devs) == 1
+    assert devs[0].model == "AVR-X2800H"
+    assert devs[0].name == "Denon Salon"
+    assert devs[0].extra["volume_pct"] == 45
+
+
