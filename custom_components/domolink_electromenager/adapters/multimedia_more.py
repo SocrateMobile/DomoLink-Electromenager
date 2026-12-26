@@ -510,9 +510,26 @@ class GoogleCastAdapter(BaseApplianceAdapter):
 
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
         info = await self._get("/setup/eureka_info")
-        name = str(info.get("name") or f"Google Cast ({self._host})")
-        model = str(info.get("model_name") or "Chromecast / Google TV")
-        is_audio = any(k in model.lower() for k in ("audio", "nest", "home", "harman", "jbl", "speaker"))
+        detail = info.get("detail") if isinstance(info.get("detail"), dict) else {}
+        dev_info = info.get("device_info") if isinstance(info.get("device_info"), dict) else {}
+        name = str(info.get("name") or dev_info.get("name") or f"Google Cast ({self._host})")
+        model = str(
+            info.get("model_name")
+            or detail.get("model_name")
+            or dev_info.get("model_name")
+            or dev_info.get("manufacturer")
+            or "Chromecast / Google TV"
+        )
+        is_audio = any(k in model.lower() for k in ("audio", "nest", "home", "harman", "jbl", "speaker", "marshall"))
+        sources = ["YouTube", "Netflix", "Spotify", "Prime Video", "Disney+"]
+        extra: dict[str, Any] = {
+            "source": "Cast",
+            "source_list": ["Cast", *sources],
+        }
+        if info.get("cast_build_revision"):
+            extra["firmware"] = str(info["cast_build_revision"])
+        if info.get("signal_level") is not None:
+            extra["signal_level"] = info["signal_level"]
         return [
             ApplianceDevice(
                 uid=self.make_uid(str(info.get("ssdp_udn") or self._host)),
@@ -531,15 +548,22 @@ class GoogleCastAdapter(BaseApplianceAdapter):
                 supports_power=False,
                 supports_stop=True,
                 is_on=True,
-                extra={"source": "Cast", "source_list": ["Cast", "YouTube", "Netflix", "Spotify"]},
+                supported_programs=sources,
+                extra=extra,
             )
         ]
 
     async def async_execute_command(
         self, appliance_id: str, command: str, params: dict[str, Any] | None = None
     ) -> None:
+        params = params or {}
+        if command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
+            app = quote(str(params.get("source") or params.get("program") or "YouTube"))
+            async with self.session.post(f"http://{self._host}:{self._port}/apps/{app}") as _:
+                return None
         if command == CMD_STOP:
-            async with self.session.delete(f"http://{self._host}:{self._port}/apps/YouTube") as _:
+            app = quote(str(params.get("source") or "YouTube"))
+            async with self.session.delete(f"http://{self._host}:{self._port}/apps/{app}") as _:
                 return None
         raise ValueError(f"Unsupported Google Cast HTTP command: {command}")
 
