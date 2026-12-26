@@ -329,20 +329,100 @@ async def _probe_onkyo_eiscp_udp(timeout: float = 1.0) -> list[DiscoveredApplian
         return []
 
 
+async def _probe_ssdp_udp(timeout: float = 1.2) -> list[DiscoveredAppliance]:
+    """Send UPnP/SSDP M-SEARCH multicast (239.255.255.250:1900) for Denon/Marantz/HEOS/Sonos/TVs."""
+
+    def _run_ssdp() -> list[DiscoveredAppliance]:
+        results: list[DiscoveredAppliance] = []
+        seen: set[tuple[str, str]] = set()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(timeout)
+        queries = (
+            "M-SEARCH * HTTP/1.1\r\n"
+            "HOST: 239.255.255.250:1900\r\n"
+            "MAN: \"ssdp:discover\"\r\n"
+            "MX: 1\r\n"
+            "ST: urn:schemas-denon-com:device:AiosDevice:1\r\n\r\n",
+            "M-SEARCH * HTTP/1.1\r\n"
+            "HOST: 239.255.255.250:1900\r\n"
+            "MAN: \"ssdp:discover\"\r\n"
+            "MX: 1\r\n"
+            "ST: ssdp:all\r\n\r\n",
+        )
+        try:
+            for q in queries:
+                sock.sendto(q.encode("ascii"), ("239.255.255.250", 1900))
+            while True:
+                try:
+                    data, addr = sock.recvfrom(4096)
+                except (TimeoutError, OSError):
+                    break
+                host = addr[0]
+                text = data.decode("utf-8", errors="ignore")
+                low = text.lower()
+                loc_m = re.search(r"location:\s*http://[^/:]+:(\d+)", low)
+                loc_port = int(loc_m.group(1)) if loc_m else 0
+
+                brand: str | None = None
+                port = 80
+                label = ""
+                if any(k in low for k in ("denon", "marantz", "aiosdevice", "act-denon")):
+                    brand = "denon"
+                    port = 8080 if loc_port in (8080, 60006) else (loc_port or 80)
+                    label = "Denon / Marantz AVR"
+                elif "sonos" in low:
+                    brand, port, label = "sonos", 1400, "Sonos"
+                elif "roku" in low:
+                    brand, port, label = "roku", 8060, "Roku / TCL"
+                elif "webos" in low or "lge" in low:
+                    brand, port, label = "lg_webos", 3000, "LG webOS TV"
+                elif "samsung" in low and ("tizen" in low or "mediarenderer" in low or "dmr" in low):
+                    brand, port, label = "samsung_tizen", 8001, "Samsung TV"
+                elif "sony" in low and "bravia" in low:
+                    brand, port, label = "sony_bravia", 80, "Sony BRAVIA"
+                elif "yamaha" in low:
+                    brand, port, label = "yamaha", 80, "Yamaha MusicCast"
+
+                if brand and (brand, host) not in seen:
+                    seen.add((brand, host))
+                    results.append(
+                        DiscoveredAppliance(
+                            brand=brand,
+                            host=host,
+                            port=port,
+                            name=f"{label} ({host})",
+                            service_type="ssdp:1900",
+                        )
+                    )
+        except OSError:
+            pass
+        finally:
+            sock.close()
+        return results
+
+    try:
+        return await asyncio.to_thread(_run_ssdp)
+    except Exception as err:  # pragma: no cover - defensive
+        _LOGGER.debug("SSDP UDP probe error: %s", err)
+        return []
+
+
 async def async_discover_local_appliances(
     hass: HomeAssistant, timeout: float = 2.0
 ) -> list[DiscoveredAppliance]:
-    """Run mDNS + UDP local discovery and return deduplicated appliances."""
-    mdns_res, udp_res, onkyo_res = await asyncio.gather(
+    """Run mDNS + UDP + SSDP local discovery and return deduplicated appliances."""
+    mdns_res, udp_res, onkyo_res, ssdp_res = await asyncio.gather(
         _browse_mdns(hass, timeout=timeout),
         _probe_irobot_udp(timeout=min(timeout, 1.2)),
         _probe_onkyo_eiscp_udp(timeout=min(timeout, 1.0)),
+        _probe_ssdp_udp(timeout=min(timeout, 1.2)),
         return_exceptions=True,
     )
     combined: list[DiscoveredAppliance] = []
     by_host: dict[str, DiscoveredAppliance] = {}
-    # Process native protocol probes first so e.g. Onkyo eISCP wins over generic Google Cast on same IP
-    for batch in (onkyo_res, udp_res, mdns_res):
+    # Process native protocol probes first so Onkyo/Denon win over generic Google Cast on same IP
+    for batch in (onkyo_res, ssdp_res, udp_res, mdns_res):
         if not isinstance(batch, list):
             continue
         for item in batch:
