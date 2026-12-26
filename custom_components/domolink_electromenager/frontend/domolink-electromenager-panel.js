@@ -370,6 +370,8 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     this._toastTimer = null;
     this._lastUpdated = null;
     this._initialized = false;
+    this._pendingRender = false;
+    this._lastModalKey = null;
   }
 
   set hass(hass) {
@@ -446,7 +448,27 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
       this._error = err?.message || "Impossible de charger le tableau de bord DomoLink.";
     } finally {
       this._loading = false;
-      this.render();
+      const activeEl = this.shadowRoot?.activeElement;
+      const isInteracting =
+        silent &&
+        activeEl &&
+        ["SELECT", "INPUT", "TEXTAREA"].includes(activeEl.tagName);
+      if (isInteracting) {
+        this._pendingRender = true;
+        activeEl.addEventListener(
+          "blur",
+          () => {
+            if (this._pendingRender) {
+              this._pendingRender = false;
+              this.render();
+            }
+          },
+          { once: true }
+        );
+      } else {
+        this._pendingRender = false;
+        this.render();
+      }
       this._scheduleRefresh();
     }
   }
@@ -763,6 +785,18 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
 
   render() {
     if (!this.shadowRoot) return;
+
+    const modalKey = this._selectedUid
+      ? `${this._selectedUid}:${this._modalTab}`
+      : this._settingsOpen
+        ? "settings"
+        : this._scanOpen
+          ? "scan"
+          : null;
+    const prevModalBody = this.shadowRoot.querySelector(".modal-body");
+    const keepModalScroll = modalKey && modalKey === this._lastModalKey;
+    const prevModalScroll = keepModalScroll && prevModalBody ? prevModalBody.scrollTop : 0;
+    this._lastModalKey = modalKey;
 
     const kpis = this._data?.kpis || {
       total: 0,
@@ -1314,8 +1348,8 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         }
         .modal {
           width: 100%;
-          max-width: 780px;
-          max-height: 90vh;
+          max-width: 880px;
+          max-height: 92vh;
           background: #111827;
           border: 1px solid rgba(148, 163, 184, 0.22);
           border-radius: 18px;
@@ -1668,6 +1702,17 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     `;
 
     this._bindEvents();
+
+    if (prevModalScroll > 0) {
+      const nextModalBody = this.shadowRoot.querySelector(".modal-body");
+      if (nextModalBody) {
+        nextModalBody.scrollTop = prevModalScroll;
+        requestAnimationFrame(() => {
+          const mb = this.shadowRoot?.querySelector(".modal-body");
+          if (mb) mb.scrollTop = prevModalScroll;
+        });
+      }
+    }
   }
 
   _renderCard(app) {
