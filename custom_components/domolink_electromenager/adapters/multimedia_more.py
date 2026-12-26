@@ -520,7 +520,9 @@ class GoogleCastAdapter(BaseApplianceAdapter):
             or dev_info.get("manufacturer")
             or "Chromecast / Google TV"
         )
-        is_audio = any(k in model.lower() for k in ("audio", "nest", "home", "harman", "jbl", "speaker", "marshall"))
+        is_audio = any(k in f"{model} {name}".lower() for k in ("audio", "nest", "home", "harman", "jbl", "speaker", "marshall", "onkyo", "denon", "yamaha"))
+        is_projector = any(k in f"{model} {name}".lower() for k in ("projecteur", "projector", "beamer"))
+        cat = ApplianceCategory.PROJECTOR if is_projector else (ApplianceCategory.AUDIO if is_audio else ApplianceCategory.TV)
         sources = ["YouTube", "Netflix", "Spotify", "Prime Video", "Disney+"]
         extra: dict[str, Any] = {
             "source": "Cast",
@@ -539,8 +541,8 @@ class GoogleCastAdapter(BaseApplianceAdapter):
                 brand_display=self.display_name,
                 adapter=self.__class__.__name__,
                 model=model,
-                name=name,
-                category=ApplianceCategory.AUDIO if is_audio else ApplianceCategory.TV,
+                name=name.strip(),
+                category=cat,
                 connection_mode="local",
                 online=True,
                 state="idle",

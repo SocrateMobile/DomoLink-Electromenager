@@ -370,10 +370,30 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
             if status.get(s_key) is not None:
                 consumables.append(self.build_consumable(c_key, c_label, int(status[s_key]), resettable=True))
 
+        def _flag(key: str) -> bool:
+            v = status.get(key)
+            return v is True or str(v).strip() == "1"
+
         alerts: list[ApplianceAlert] = []
-        if status.get("DoorAlarm"):
+        if status.get("DoorAlarm") or any(
+            _flag(k)
+            for k in (
+                "open_the_door_alarm",
+                "open_refrigerator_door_alarm",
+                "open_freeze_door_alarm",
+                "open_variation_door_alarm",
+            )
+        ):
             alerts.append(self.build_alert("door_alarm", "warning", "Alarme porte ouverte"))
-        if status.get("HighTempAlarm"):
+        if status.get("HighTempAlarm") or any(
+            _flag(k)
+            for k in (
+                "refr_room_over_temp_alarm",
+                "free_room_over_temp_alarm_failure",
+                "var_room_over_temp_alarm",
+                "freezing_powerdown_temp_alarm",
+            )
+        ):
             alerts.append(self.build_alert("high_temp_alarm", "critical", "Alarme température élevée"))
         if status.get("RinseAidLevel") in (0, "0", "LOW"):
             alerts.append(self.build_alert("rinse_aid_low", "warning", "Liquide de rinçage bas"))
@@ -454,14 +474,20 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
             category = ApplianceCategory.REFRIGERATION
 
         if category == ApplianceCategory.REFRIGERATION:
+            f_min = int(_temp("refrigerator_min_temperature") or 2)
+            f_max = int(_temp("refrigerator_max_temperature") or 8)
+            z_min = int(_temp("freeze_min_temperature") or -24)
+            z_max = int(_temp("freeze_max_temperature") or -15)
+            v_min = int(_temp("variation_min_temperature") or -18)
+            v_max = int(_temp("variation_max_temperature") or 5)
             num_ctrls: dict[str, dict[str, Any]] = {}
             if "refrigerator_temperature" in status or "FridgeTargetTemp" in status:
                 cur_f = _temp("refrigerator_temperature", "FridgeTargetTemp")
                 num_ctrls["fridge_temp"] = {
                     "label": "Cible Réfrigérateur",
                     "value": int(round(cur_f)) if cur_f is not None else 4,
-                    "min": 2,
-                    "max": 8,
+                    "min": f_min,
+                    "max": f_max,
                     "step": 1,
                     "unit": "°C",
                 }
@@ -470,8 +496,8 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
                 num_ctrls["freezer_temp"] = {
                     "label": "Cible Congélateur",
                     "value": int(round(cur_z)) if cur_z is not None else -18,
-                    "min": -24,
-                    "max": -15,
+                    "min": z_min,
+                    "max": z_max,
                     "step": 1,
                     "unit": "°C",
                 }
@@ -480,8 +506,8 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
                 num_ctrls["convertible_temp"] = {
                     "label": "Cible Zone convertible",
                     "value": int(round(cur_v)) if cur_v is not None else 0,
-                    "min": -18,
-                    "max": 5,
+                    "min": v_min,
+                    "max": v_max,
                     "step": 1,
                     "unit": "°C",
                 }
@@ -490,9 +516,20 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
 
         supported_options: dict[str, list[str]] = {}
         if category == ApplianceCategory.REFRIGERATION:
-            supported_options["holiday"] = ["true", "false"]
-            supported_options["super_cool"] = ["true", "false"]
-            supported_options["super_freeze"] = ["true", "false"]
+            if str(status.get("existing_holiday_mode", "1")) != "0":
+                supported_options["holiday"] = ["true", "false"]
+            if str(status.get("existing_sr_mode", "1")) != "0":
+                supported_options["super_cool"] = ["true", "false"]
+            if str(status.get("existing_sf_mode", "1")) != "0":
+                supported_options["super_freeze"] = ["true", "false"]
+            if str(status.get("existing_save_mode", "0")) == "1":
+                supported_options["eco_mode"] = ["true", "false"]
+            extra["super_cool"] = _flag("sr_mode") or _flag("fast_cooling") or _flag("SuperCool")
+            extra["super_freeze"] = _flag("sf_mode") or _flag("fast_freezing") or _flag("SuperFreeze")
+            if status.get("environment_humidity") is not None:
+                extra["humidity"] = _temp("environment_humidity")
+            if status.get("environment_real_temperature") is not None:
+                extra["ambient_temp"] = _temp("environment_real_temperature")
         elif category == ApplianceCategory.LAUNDRY:
             supported_options["steam_mode"] = ["true", "false"]
             supported_options["anti_crease"] = ["true", "false"]
@@ -529,16 +566,28 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
             current_temp=float(current_temp) if current_temp is not None else None,
             spin_speed=f"{status['SpinSpeed']} rpm" if status.get("SpinSpeed") else None,
             dryness_level=str(status["DryLevel"]) if status.get("DryLevel") is not None else None,
-            min_temp=2 if is_fridge_026 else None,
-            max_temp=8 if is_fridge_026 else None,
+            min_temp=int(_temp("refrigerator_min_temperature") or 2) if is_fridge_026 else None,
+            max_temp=int(_temp("refrigerator_max_temperature") or 8) if is_fridge_026 else None,
             supports_power=True,
             is_on=bool(status.get("Power", 1)),
             supports_start_pause=category != ApplianceCategory.REFRIGERATION,
             supports_stop=category != ApplianceCategory.REFRIGERATION,
             supports_delay_start=category != ApplianceCategory.REFRIGERATION,
             remote_start_ready=bool(status["RemoteControl"]) if "RemoteControl" in status else None,
-            child_lock=bool(status["ChildLock"]) if "ChildLock" in status else None,
-            door_open=bool(status["DoorOpen"]) if "DoorOpen" in status else None,
+            child_lock=(
+                bool(status["ChildLock"])
+                if "ChildLock" in status
+                else (_flag("child_lock_switch_status") or _flag("lock_key") if ("child_lock_switch_status" in status or "lock_key" in status) else None)
+            ),
+            door_open=(
+                bool(status["DoorOpen"])
+                if "DoorOpen" in status
+                else (
+                    any(_flag(k) for k in ("refr_room_open", "free_room_open", "vari_room_open"))
+                    if any(k in status for k in ("refr_room_open", "free_room_open", "vari_room_open"))
+                    else None
+                )
+            ),
             supported_options=supported_options,
             energy_kwh_cycle=float(status["EnergyConsumption"]) if status.get("EnergyConsumption") is not None else None,
             water_l_cycle=float(status["WaterConsumption"]) if status.get("WaterConsumption") is not None else None,
@@ -608,8 +657,9 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
 
             opt_map = {
                 "holiday": (_pick_key(("holiday_mode", "HolidayMode"), "HolidayMode"), is_true),
-                "super_cool": (_pick_key(("fast_cooling", "super_cool", "SuperCool"), "SuperCool"), is_true),
-                "super_freeze": (_pick_key(("fast_freezing", "super_freeze", "SuperFreeze"), "SuperFreeze"), is_true),
+                "super_cool": (_pick_key(("sr_mode", "fast_cooling", "super_cool", "SuperCool"), "SuperCool"), is_true),
+                "super_freeze": (_pick_key(("sf_mode", "fast_freezing", "super_freeze", "SuperFreeze"), "SuperFreeze"), is_true),
+                "eco_mode": (_pick_key(("save_mode", "EcoMode"), "save_mode"), is_true),
                 "steam_mode": ("SteamMode", is_true),
                 "anti_crease": ("AntiCrease", is_true),
                 "auto_door_open": ("AutoDoorOpen", is_true),

@@ -95,6 +95,10 @@ const OPTION_LABELS_FR = {
   holiday: "Mode Vacances",
   super_cool: "Super Froid",
   super_freeze: "Super Congélation",
+  eco_mode: "Mode Éco",
+  vario_speed: "VarioSpeed (Rapide)",
+  extra_dry: "Séchage Extra",
+  half_load: "Demi-charge",
 };
 
 const REMOTE_KEY_LABELS = {

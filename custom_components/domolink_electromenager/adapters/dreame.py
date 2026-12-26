@@ -437,7 +437,6 @@ class DreameAdapter(BaseApplianceAdapter):
             supported_programs=list(SUCTION_LEVELS.values()),
             supported_options={
                 "suction": list(SUCTION_LEVELS.values()),
-                "suction_level": list(SUCTION_LEVELS.values()),
                 "water_level": list(WATER_LEVELS.values()),
                 "cleaning_mode": list(CLEANING_MODES.values()),
                 "mop_extend": ["on", "off"],

@@ -470,7 +470,11 @@ class OnkyoAdapter(BaseApplianceAdapter):
         z2_muted = res.get("ZMT", "ZMT00").endswith("01")
         slz = res.get("SLZ", "SLZ2B")
         z2_src_code = slz[3:5].upper() if len(slz) >= 5 else "2B"
-        z2_source = selectors.get(z2_src_code, _EISCP_SOURCES.get(z2_src_code, z2_src_code))
+        z2_source = (
+            "Source Principale"
+            if z2_src_code == "80"
+            else selectors.get(z2_src_code, _EISCP_SOURCES.get(z2_src_code, z2_src_code))
+        )
 
         ltn_map = {"00": "off", "01": "low", "02": "high"}
         late_night = ltn_map.get(res.get("LTN", "LTN00")[3:5], "off")
@@ -548,8 +552,16 @@ class OnkyoAdapter(BaseApplianceAdapter):
                     "music_optimizer": music_opt,
                     "hdmi_out": hdmi_out,
                     "dimmer": dimmer,
-                    "audio_format": res.get("IFA", "")[3:] or None,
-                    "video_format": res.get("IFV", "")[3:] or None,
+                    "audio_format": (
+                        None
+                        if not is_on or res.get("IFA", "")[3:] in ("", "N/A")
+                        else res.get("IFA", "")[3:]
+                    ),
+                    "video_format": (
+                        None
+                        if not is_on or res.get("IFV", "")[3:].startswith("No Video")
+                        else (res.get("IFV", "")[3:] or None)
+                    ),
                     "media_title": res.get("NTI", "")[3:] or None,
                     "media_artist": res.get("NAT", "")[3:] or None,
                     "media_album": res.get("NAL", "")[3:] or None,
