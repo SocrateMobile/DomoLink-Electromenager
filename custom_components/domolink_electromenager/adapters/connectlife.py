@@ -6,6 +6,7 @@ import base64
 import datetime as dt
 import hashlib
 import json
+import logging
 import secrets
 from typing import Any, cast
 
@@ -87,6 +88,8 @@ _CONNECTLIFE_STATUS_MAP: dict[str, str] = {
     "finished": "finished",
     "error": "error",
 }
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class WineCooler3ZoneMixin:
@@ -336,7 +339,11 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
                 if isinstance(item, dict) and "key" in item
             }
 
-        online = bool(raw.get("offlineState", 0) == 0 and raw.get("connected", True))
+        try:
+            offline_state = int(raw.get("offlineState", 1))
+        except (TypeError, ValueError):
+            offline_state = 1
+        online = bool(offline_state == 1 and raw.get("connected", True))
         raw_state = str(
             status.get("RunningState")
             or status.get("OperationState")
@@ -372,19 +379,48 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
         if status.get("SaltLevel") in (0, "0", "LOW"):
             alerts.append(self.build_alert("salt_low", "warning", "Sel régénérant bas"))
 
+        def _temp(*keys: str) -> float | None:
+            for key in keys:
+                try:
+                    value = float(status[key])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if value != -40:  # -40 : compartiment ou sonde absent
+                    return value
+            return None
+
         zones = self.extract_wine_cooler_zones(status)
         if not zones:
-            for z_label, cur_k, tgt_k in (
-                ("Réfrigérateur", "FridgeTemp", "FridgeTargetTemp"),
-                ("Congélateur", "FreezerTemp", "FreezerTargetTemp"),
-                ("Zone convertible", "MyFreshChoiceTemp", "ConvertTemp"),
+            for z_label, cur_keys, tgt_keys in (
+                (
+                    "Réfrigérateur",
+                    ("FridgeTemp", "refrigerator_real_temperature", "refrigerator_sensor_real_temperature"),
+                    ("FridgeTargetTemp", "refrigerator_temperature"),
+                ),
+                (
+                    "Congélateur",
+                    ("FreezerTemp", "freeze_real_temperature", "freeze_sensor_real_temperature"),
+                    ("FreezerTargetTemp", "freeze_temperature"),
+                ),
+                (
+                    "Zone convertible",
+                    ("MyFreshChoiceTemp", "variation_real_temperature", "variation_sensor_real_temperature"),
+                    ("ConvertTemp", "variation_temperature"),
+                ),
             ):
-                if status.get(cur_k) is not None or status.get(tgt_k) is not None:
-                    zones.append({
-                        "name": z_label,
-                        "current_temp": float(status[cur_k]) if status.get(cur_k) is not None else None,
-                        "target_temp": float(status[tgt_k]) if status.get(tgt_k) is not None else None,
-                    })
+                current, target = _temp(*cur_keys), _temp(*tgt_keys)
+                if current is not None or target is not None:
+                    zones.append({"name": z_label, "current_temp": current, "target_temp": target})
+
+        # 026 = famille des réfrigérateurs ConnectLife
+        if app_type == "026":
+            category = ApplianceCategory.REFRIGERATION
+
+        if category == ApplianceCategory.REFRIGERATION and not zones:
+            _LOGGER.warning(
+                "Frigo ConnectLife sans température. Données reçues : %s",
+                ", ".join(sorted(status)) or "aucune",
+            )
 
         smart_delay = status.get("DryerSmartDelay")
         delay_seconds = (
@@ -428,6 +464,10 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
             supported_options["auto_door_open"] = ["true", "false"]
             supported_options["speed_wash"] = ["true", "false"]
 
+        is_fridge_026 = "refrigerator_temperature" in status
+        if is_fridge_026:
+            self.__dict__.setdefault("_fridges", set()).add(puid)
+
         rem_min = status.get("RemainingTime")
         target_temp = status.get("TargetTemperature") or (zones[0]["target_temp"] if zones else None)
         current_temp = status.get("CurrentTemperature") or (zones[0]["current_temp"] if zones else None)
@@ -452,11 +492,13 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
             current_temp=float(current_temp) if current_temp is not None else None,
             spin_speed=f"{status['SpinSpeed']} rpm" if status.get("SpinSpeed") else None,
             dryness_level=str(status["DryLevel"]) if status.get("DryLevel") is not None else None,
+            min_temp=2 if is_fridge_026 else None,
+            max_temp=8 if is_fridge_026 else None,
             supports_power=True,
             is_on=bool(status.get("Power", 1)),
-            supports_start_pause=True,
-            supports_stop=True,
-            supports_delay_start=True,
+            supports_start_pause=category != ApplianceCategory.REFRIGERATION,
+            supports_stop=category != ApplianceCategory.REFRIGERATION,
+            supports_delay_start=category != ApplianceCategory.REFRIGERATION,
             remote_start_ready=bool(status["RemoteControl"]) if "RemoteControl" in status else None,
             child_lock=bool(status["ChildLock"]) if "ChildLock" in status else None,
             door_open=bool(status["DoorOpen"]) if "DoorOpen" in status else None,
@@ -488,7 +530,11 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
         elif command == CMD_SET_PROGRAM:
             props = {"SelectedProgram": params.get("program")}
         elif command == CMD_SET_TEMPERATURE:
-            props = {"TargetTemperature": params.get("temperature")}
+            temperature = params.get("temperature")
+            if appliance_id in getattr(self, "_fridges", set()) and temperature is not None:
+                props = {"refrigerator_temperature": max(2, min(8, int(round(float(temperature)))))}
+            else:
+                props = {"TargetTemperature": temperature}
         elif command == CMD_SET_DELAY_START:
             mins = int(params["seconds"]) // 60 if "seconds" in params else int(params.get("minutes", 0))
             props = {"DryerSmartDelay": mins}

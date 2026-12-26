@@ -49,6 +49,13 @@ const BRAND_COLORS = {
   bowers_wilkins: "#1f2937",
   hisense_tv: "#00a0af",
   tcl_tv: "#dc2626",
+  heos: "#1e3a8a",
+  samsung_tizen: "#1428a0",
+  apple_tv: "#111827",
+  fire_tv: "#f97316",
+  jbl: "#ea580c",
+  harman_kardon: "#334155",
+  marshall: "#78350f",
 };
 
 const OPTION_LABELS_FR = {
@@ -85,6 +92,9 @@ const OPTION_LABELS_FR = {
   water_level: "Niveau d'eau",
   cleaning_mode: "Mode de nettoyage",
   mop_extend: "Extension serpillère",
+  holiday: "Mode Vacances",
+  super_cool: "Super Froid",
+  super_freeze: "Super Congélation",
 };
 
 const REMOTE_KEY_LABELS = {
@@ -147,6 +157,38 @@ const CONNECTION_LABELS = {
 };
 
 const ACTIVE_STATES = new Set(["running", "delayed", "cleaning", "preheating"]);
+
+const SAMSUNG_COURSE_NAMES = {
+  "1B": "Coton",
+  "1C": "Éco 40-60",
+  "1D": "Super Speed",
+  "1E": "Rapide 15 min",
+};
+
+const PHASE_LABELS_FR = {
+  wash: "Lavage",
+  rinse: "Rinçage",
+  spin: "Essorage",
+  drying: "Séchage",
+  prewash: "Prélavage",
+  weightSensing: "Pesée",
+  delayWash: "Départ différé",
+  airWash: "Aération",
+  cooling: "Refroidissement",
+  finish: "Terminé",
+};
+
+function programLabel(name) {
+  const m = /Course_([0-9A-F]+)$/i.exec(String(name));
+  if (!m) return String(name);
+  const code = m[1].toUpperCase();
+  return SAMSUNG_COURSE_NAMES[code] || `Programme ${code}`;
+}
+
+function phaseLabel(phase) {
+  if (!phase || String(phase).toLowerCase() === "none") return "";
+  return PHASE_LABELS_FR[phase] || String(phase);
+}
 
 function esc(str) {
   if (str === null || str === undefined) return "";
@@ -1551,7 +1593,18 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     const warnTooltip = alertMessages.join(" • ");
 
     const snippets = [];
-    if (app.current_temp !== null && app.current_temp !== undefined) {
+    const zones = app.extra && Array.isArray(app.extra.zones) ? app.extra.zones : [];
+    const hasVal = (v) => v !== null && v !== undefined;
+    const coldZones = app.category === "refrigeration"
+      ? zones.filter((z) => hasVal(z.current_temp) || hasVal(z.target_temp))
+      : [];
+    if (coldZones.length) {
+      coldZones.forEach((z) => {
+        const icon = z.name === "Congélateur" ? "❄️" : z.name === "Zone convertible" ? "🔄" : "🌡️";
+        const value = hasVal(z.current_temp) ? z.current_temp : z.target_temp;
+        snippets.push(`${icon} ${Number(value)}°C`);
+      });
+    } else if (app.current_temp !== null && app.current_temp !== undefined) {
       snippets.push(`🌡️ ${app.current_temp}°C`);
     } else if (app.target_temp !== null && app.target_temp !== undefined) {
       snippets.push(`🎯 ${app.target_temp}°C`);
@@ -1598,7 +1651,9 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     } else if (app.supports_start_pause) {
       if (app.state === "running") {
         quickBtnHtml = `<button class="btn btn-sm quick-cmd" data-uid="${esc(app.uid)}" data-cmd="pause">Pause</button>`;
-      } else {
+      } else if (app.remote_start_ready === false) {
+        quickBtnHtml = `<span style="font-size:0.78rem;color:#94a3b8">Démarrage à distance désactivé</span>`;
+      } else if (app.category !== "cooking") {
         quickBtnHtml = `<button class="btn btn-sm btn-primary quick-cmd" data-uid="${esc(app.uid)}" data-cmd="start">Démarrer</button>`;
       }
     }
@@ -1629,10 +1684,12 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
             : ""}
         </div>
 
+        ${app.category === "refrigeration" && !app.program_name ? "" : `
         <div class="program-line">
-          ${app.program_name ? `<strong>${esc(app.program_name)}</strong>` : "Aucun programme actif"}
-          ${app.program_phase ? ` — <span style="color:#94a3b8">${esc(app.program_phase)}</span>` : ""}
+          ${app.program_name ? `<strong>${esc(programLabel(app.program_name))}</strong>` : "Aucun programme actif"}
+          ${phaseLabel(app.program_phase) ? ` — <span style="color:#94a3b8">${esc(phaseLabel(app.program_phase))}</span>` : ""}
         </div>
+        `}
 
         ${isRunningOrDelayed ? `
           <div class="progress-track">
@@ -1761,11 +1818,33 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     const presets = Array.isArray(extra.presets) ? extra.presets : [];
     const remoteKeys = Array.isArray(extra.remote_keys) ? extra.remote_keys : [];
 
+    const isRefrig = app.category === "refrigeration";
+    const coldZonesCtrl = isRefrig && Array.isArray(extra.zones) ? extra.zones : [];
+
     return `
       ${remoteDisabled ? `
         <div class="banner-warn">
           ⚠️ <strong>Démarrage à distance désactivé</strong> sur l'appareil (Remote Start non armé).
           Activez le contrôle à distance sur le bandeau de l'appareil pour lancer un cycle.
+        </div>
+      ` : ""}
+
+      ${coldZonesCtrl.length > 0 ? `
+        <div class="panel-box">
+          <h4>Températures des compartiments</h4>
+          <div class="kv-grid">
+            ${coldZonesCtrl.map((z) => {
+              const cur = z.current_temp ?? z.current ?? z.temp;
+              const tgt = z.target_temp ?? z.target;
+              const zName = z.name || z.label || (z.zone !== undefined ? `Zone ${Number(z.zone) + 1}` : "Zone");
+              return `
+                <div class="kv-item">
+                  <div class="kv-k">${esc(zName)}</div>
+                  <div class="kv-v">${cur !== undefined && cur !== null ? `${esc(cur)}°C` : "—"} ${tgt !== undefined && tgt !== null ? `<span style="font-size:0.75rem;color:#94a3b8">(cible ${esc(tgt)}°C)</span>` : ""}</div>
+                </div>
+              `;
+            }).join("")}
+          </div>
         </div>
       ` : ""}
 
@@ -1956,10 +2035,12 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
       <div class="panel-box">
         <h4>État détaillé</h4>
         <div class="kv-grid">
-          <div class="kv-item"><div class="kv-k">Programme</div><div class="kv-v">${esc(app.program_name || "—")}</div></div>
-          <div class="kv-item"><div class="kv-k">Phase</div><div class="kv-v">${esc(app.program_phase || "—")}</div></div>
-          <div class="kv-item"><div class="kv-k">Restant</div><div class="kv-v">${formatDuration(app.remaining_seconds)}</div></div>
-          <div class="kv-item"><div class="kv-k">Écoulé</div><div class="kv-v">${formatDuration(app.elapsed_seconds)}</div></div>
+          ${app.category !== "refrigeration" ? `
+            <div class="kv-item"><div class="kv-k">Programme</div><div class="kv-v">${esc(app.program_name ? programLabel(app.program_name) : "—")}</div></div>
+            <div class="kv-item"><div class="kv-k">Phase</div><div class="kv-v">${esc(phaseLabel(app.program_phase) || "—")}</div></div>
+            <div class="kv-item"><div class="kv-k">Restant</div><div class="kv-v">${formatDuration(app.remaining_seconds)}</div></div>
+            <div class="kv-item"><div class="kv-k">Écoulé</div><div class="kv-v">${formatDuration(app.elapsed_seconds)}</div></div>
+          ` : ""}
           ${app.spin_speed ? `<div class="kv-item"><div class="kv-k">Essorage</div><div class="kv-v">${esc(app.spin_speed)}</div></div>` : ""}
           ${app.dryness_level ? `<div class="kv-item"><div class="kv-k">Séchage</div><div class="kv-v">${esc(app.dryness_level)}</div></div>` : ""}
           ${app.door_open !== null && app.door_open !== undefined ? `<div class="kv-item"><div class="kv-k">Porte</div><div class="kv-v">${app.door_open ? "Ouverte" : "Fermée"}</div></div>` : ""}

@@ -1128,3 +1128,51 @@ def test_white_goods_apk_parity_extensions() -> None:
     assert len(miele_dev.extra["zones"]) == 2
     asyncio.run(miele.async_execute_command("M1", CMD_SET_DELAY_START, {"seconds": 3600}))
     assert miele_sess.calls[-1]["json"] == {"startTime": [1, 0]}
+
+
+def test_connectlife_fridge_026_and_offline_state() -> None:
+    """Verify ConnectLife fridge 026 (offlineState=1 online, real temps, -40 sentinel, 2-8C set)."""
+    session = _MockSession([])
+    adapter = ConnectLifeAdapter(session, {"token": "cl_tok"}, "e_cl_fridge")
+
+    raw_online = {
+        "puid": "FRIDGE-026",
+        "deviceTypeCode": "026",
+        "deviceFeatureCode": "1b0560z0285j",
+        "deviceNickName": "Réfrigérateur",
+        "offlineState": 1,
+        "statusList": {
+            "refrigerator_real_temperature": 4,
+            "refrigerator_temperature": 5,
+            "freeze_real_temperature": -20,
+            "freeze_temperature": -18,
+            "variation_real_temperature": -40,  # sentinel = absent
+            "variation_temperature": -7,
+        },
+    }
+    dev = adapter.normalize_appliance(raw_online)
+    assert dev.online is True
+    assert dev.state == "idle"
+    assert dev.category == ApplianceCategory.REFRIGERATION
+    assert dev.supports_start_pause is False
+    assert dev.supports_stop is False
+    assert dev.supports_delay_start is False
+    assert dev.min_temp == 2
+    assert dev.max_temp == 8
+    zones = dev.extra["zones"]
+    assert len(zones) == 3
+    assert zones[0] == {"name": "Réfrigérateur", "current_temp": 4.0, "target_temp": 5.0}
+    assert zones[1] == {"name": "Congélateur", "current_temp": -20.0, "target_temp": -18.0}
+    assert zones[2] == {"name": "Zone convertible", "current_temp": None, "target_temp": -7.0}
+
+    # offlineState=0 MUST be offline
+    raw_offline = {**raw_online, "offlineState": 0}
+    dev_off = adapter.normalize_appliance(raw_offline)
+    assert dev_off.online is False
+    assert dev_off.state == "offline"
+
+    # CMD_SET_TEMPERATURE on ConnectLife 026 fridge uses refrigerator_temperature clamped [2, 8]
+    asyncio.run(adapter.async_execute_command("FRIDGE-026", CMD_SET_TEMPERATURE, {"temperature": 3}))
+    assert session.calls[-1]["json"]["properties"] == {"refrigerator_temperature": 3}
+    asyncio.run(adapter.async_execute_command("FRIDGE-026", CMD_SET_TEMPERATURE, {"temperature": 12}))
+    assert session.calls[-1]["json"]["properties"] == {"refrigerator_temperature": 8}
