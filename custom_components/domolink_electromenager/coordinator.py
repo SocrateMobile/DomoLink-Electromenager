@@ -25,7 +25,8 @@ from .const import (
     DEFAULT_SHOW_SIDEBAR_PANEL,
     DOMAIN,
 )
-from .models import ApplianceDevice
+from .cold_monitor import async_get_cold_monitor, async_persist_cold_monitor
+from .models import ApplianceCategory, ApplianceDevice
 from .prefs import get_cached_user_prefs
 
 _LOGGER = logging.getLogger(__name__)
@@ -133,8 +134,31 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
             raise UpdateFailed(f"Communication error with {self.brand}: {err}") from err
 
         result = {dev.uid: dev for dev in devices}
+        await self._async_run_cold_monitoring(result)
         await self._async_process_notifications(result)
         return result
+
+    async def _async_run_cold_monitoring(
+        self, devices: dict[str, ApplianceDevice]
+    ) -> None:
+        """Record temperature history & detect rapid/long-term drift on refrigeration appliances."""
+        fridges = [
+            d for d in devices.values() if d.category == ApplianceCategory.REFRIGERATION
+        ]
+        if not fridges:
+            return
+        monitor = await async_get_cold_monitor(self.hass)
+        for dev in fridges:
+            cold_alerts, health = monitor.record_and_analyze(dev)
+            if health:
+                dev.extra["cold_health"] = health
+            if cold_alerts:
+                existing_codes = {a.code for a in dev.alerts}
+                for al in cold_alerts:
+                    if al.code not in existing_codes:
+                        dev.alerts.append(al)
+                        existing_codes.add(al.code)
+        await async_persist_cold_monitor(self.hass)
 
     async def _async_process_notifications(
         self, devices: dict[str, ApplianceDevice]

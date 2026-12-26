@@ -190,6 +190,29 @@ function phaseLabel(phase) {
   return PHASE_LABELS_FR[phase] || String(phase);
 }
 
+function renderTempSparkline(points, accent = "#38bdf8") {
+  if (!Array.isArray(points) || points.length < 2) {
+    return `<div style="font-size:0.74rem;color:#64748b;margin-top:6px">Collecte de la courbe en cours…</div>`;
+  }
+  const vals = points.map(Number).filter((v) => !Number.isNaN(v));
+  if (vals.length < 2) return "";
+  const min = Math.min(...vals);
+  const max = Math.max(...vals);
+  const span = Math.max(1, max - min);
+  const w = 180;
+  const h = 38;
+  const coords = vals
+    .map((v, i) => {
+      const x = ((i / (vals.length - 1)) * (w - 8) + 4).toFixed(1);
+      const y = (h - 4 - ((v - min) / span) * (h - 8)).toFixed(1);
+      return `${x},${y}`;
+    })
+    .join(" ");
+  return `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:38px;margin-top:6px;display:block">
+    <polyline fill="none" stroke="${accent}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="${coords}" />
+  </svg>`;
+}
+
 function esc(str) {
   if (str === null || str === undefined) return "";
   return String(str)
@@ -1988,6 +2011,9 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
 
     const isRefrig = app.category === "refrigeration";
     const coldZonesCtrl = isRefrig && Array.isArray(extra.zones) ? extra.zones : [];
+    const coldHealth = isRefrig && extra.cold_health && Array.isArray(extra.cold_health.zones)
+      ? extra.cold_health
+      : null;
 
     return `
       ${remoteDisabled ? `
@@ -1997,7 +2023,31 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         </div>
       ` : ""}
 
-      ${coldZonesCtrl.length > 0 ? `
+      ${coldHealth ? `
+        <div class="panel-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+            <h4 style="margin:0">❄️ Surveillance Froid &amp; Courbes (2h / 7j)</h4>
+            <span style="font-size:0.76rem;font-weight:700;padding:3px 9px;border-radius:999px;background:${coldHealth.status === "critical" ? "rgba(239,68,68,0.2);color:#fca5a5" : coldHealth.status === "warning" ? "rgba(251,191,36,0.2);color:#fde68a" : "rgba(52,211,153,0.18);color:#6ee7b7"}">
+              ${coldHealth.status === "critical" ? "🚨 Anomalie rapide" : coldHealth.status === "warning" ? "⚠️ Dérive détectée" : "✅ Froid stable"}
+            </span>
+          </div>
+          <div class="kv-grid">
+            ${coldHealth.zones.map((z) => {
+              const color = z.status === "critical" ? "#f87171" : z.status === "warning" ? "#fbbf24" : "#38bdf8";
+              const d2 = z.delta_2h !== null && z.delta_2h !== undefined ? `${z.delta_2h > 0 ? "+" : ""}${z.delta_2h}°C / 2h` : "— / 2h";
+              const d7 = z.delta_long !== null && z.delta_long !== undefined ? `${z.delta_long > 0 ? "+" : ""}${z.delta_long}°C / 7j` : `Moy. 24h : ${z.avg_24h}°C`;
+              return `
+                <div class="kv-item">
+                  <div class="kv-k">${esc(z.name)}</div>
+                  <div class="kv-v">${esc(z.current)}°C ${z.target !== null && z.target !== undefined ? `<span style="font-size:0.75rem;color:#94a3b8">(cible ${esc(z.target)}°C)</span>` : ""}</div>
+                  <div style="font-size:0.72rem;color:#94a3b8;margin-top:3px">${esc(d2)} • ${esc(d7)}</div>
+                  ${renderTempSparkline(z.sparkline, color)}
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      ` : coldZonesCtrl.length > 0 ? `
         <div class="panel-box">
           <h4>Températures des compartiments</h4>
           <div class="kv-grid">

@@ -220,3 +220,74 @@ def test_coordinator_volume_cap_and_notifications() -> None:
     )
     asyncio.run(coord._async_process_notifications({"w1": washer_done}))
     assert hass.services.async_call.call_count == 2  # 1 cycle finished + 1 new alert
+
+
+def test_cold_chain_rapid_and_long_term_drift_detection() -> None:
+    """Verify predictive cold-chain monitoring (rapid warming/drop + 7-day progressive drift + SuperCool suppression)."""
+    from custom_components.domolink_electromenager.cold_monitor import ColdChainMonitor
+
+    t0 = 1_700_000_000.0
+    monitor = ColdChainMonitor()
+
+    def _make_fridge(fridge_temp: float, freezer_temp: float = -18.0, super_cool: bool = False) -> ApplianceDevice:
+        return ApplianceDevice(
+            uid="cl_fridge_1",
+            entry_id="e1",
+            native_id="F1",
+            brand="connectlife",
+            brand_display="ConnectLife",
+            adapter="ConnectLifeAdapter",
+            model="1b0560z0285j",
+            name="Réfrigérateur",
+            category=ApplianceCategory.REFRIGERATION,
+            online=True,
+            extra={
+                "zones": [
+                    {"name": "Réfrigérateur", "current_temp": fridge_temp, "target_temp": 4.0},
+                    {"name": "Congélateur", "current_temp": freezer_temp, "target_temp": -18.0},
+                ],
+                "super_cool": super_cool,
+            },
+        )
+
+    # 1. Build 3-day stable baseline at 4.0°C (every 2 hours -> 36 points)
+    for i in range(36):
+        ts = t0 + i * 7200
+        alerts, health = monitor.record_and_analyze(_make_fridge(4.0), now_ts=ts)
+        assert alerts == []
+        assert health["status"] == "ok"
+
+    # 2. Rapid warming (+4.0°C in 1h: 4.0 -> 8.0°C) triggers critical alert
+    ts_warm = t0 + 36 * 7200
+    alerts_warm, health_warm = monitor.record_and_analyze(_make_fridge(8.0), now_ts=ts_warm)
+    assert any(a.code.startswith("cold_rapid_warming_") and a.severity == "critical" for a in alerts_warm)
+    assert health_warm["status"] == "critical"
+
+    # 3. Rapid drop (-3.5°C in 1h: 4.5 -> 1.0°C) triggers warning when Super Cool is OFF
+    mon_drop = ColdChainMonitor()
+    mon_drop.record_and_analyze(_make_fridge(4.5), now_ts=t0)
+    alerts_drop, _ = mon_drop.record_and_analyze(_make_fridge(1.0, super_cool=False), now_ts=t0 + 1800)
+    assert any(a.code.startswith("cold_rapid_drop_") for a in alerts_drop)
+
+    # 4. Same rapid drop is suppressed when Super Cool is ON
+    mon_super = ColdChainMonitor()
+    mon_super.record_and_analyze(_make_fridge(4.5, super_cool=True), now_ts=t0)
+    alerts_super, _ = mon_super.record_and_analyze(_make_fridge(1.0, super_cool=True), now_ts=t0 + 1800)
+    assert alerts_super == []
+
+    # 5. Long-term progressive warming (3 days at 4.0°C, then last 24h drifting slowly to 6.5°C)
+    mon_long = ColdChainMonitor()
+    for i in range(36):
+        mon_long.record_and_analyze(_make_fridge(4.0), now_ts=t0 + i * 7200)
+    base_end = t0 + 36 * 7200
+    last_alerts: list[ApplianceAlert] = []
+    last_health: dict[str, Any] = {}
+    for j in range(12):
+        # Gradual drift (+0.2°C per 2h -> never triggers 2h rapid alert, but avg 24h shifts by +2.5°C)
+        temp = 5.5 + (j * 0.2)
+        last_alerts, last_health = mon_long.record_and_analyze(
+            _make_fridge(round(temp, 1)), now_ts=base_end + (j + 1) * 7200
+        )
+    assert any(a.code.startswith("cold_long_term_warming_") for a in last_alerts)
+    assert last_health["status"] == "warning"
+    assert len(last_health["zones"][0]["sparkline"]) >= 10
