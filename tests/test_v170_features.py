@@ -1,0 +1,222 @@
+"""Unit tests for v1.7.0 features: plug links, notifications, cold controls, volume cap, eco sensors, diagnostics."""
+from __future__ import annotations
+
+import asyncio
+import sys
+import types
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from custom_components.domolink_electromenager.adapters.connectlife import ConnectLifeAdapter
+from custom_components.domolink_electromenager.adapters.liebherr import LiebherrAdapter
+from custom_components.domolink_electromenager.const import (
+    CMD_SET_NUMERIC,
+    CMD_SET_OPTION,
+    CMD_SET_VOLUME,
+    CMD_VOLUME_UP,
+    DOMAIN,
+)
+from custom_components.domolink_electromenager.models import (
+    ApplianceAlert,
+    ApplianceCategory,
+    ApplianceDevice,
+)
+from custom_components.domolink_electromenager.prefs import (
+    async_save_user_prefs,
+    collect_ha_helpers,
+    default_user_prefs,
+    merge_user_prefs,
+    read_numeric_state,
+    sanitize_diagnostics,
+)
+
+
+def _fake_hass() -> Any:
+    hass = MagicMock()
+    hass.data = {DOMAIN: {}}
+    hass.services = MagicMock()
+    hass.services.async_call = AsyncMock()
+    hass.services.async_services = MagicMock(
+        return_value={"notify": {"mobile_app_iphone": {}, "persistent_notification": {}}}
+    )
+    st_power = MagicMock(state="1250.5", entity_id="sensor.lave_linge_power", attributes={"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Lave-linge Puissance"})
+    st_energy = MagicMock(state="42.7", entity_id="sensor.lave_linge_energy", attributes={"device_class": "energy", "unit_of_measurement": "kWh", "friendly_name": "Lave-linge Énergie"})
+    st_solar = MagicMock(state="1800", entity_id="sensor.surplus_solaire", attributes={"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Surplus Solaire"})
+    state_map = {s.entity_id: s for s in (st_power, st_energy, st_solar)}
+    hass.states = MagicMock()
+    hass.states.get = MagicMock(side_effect=lambda eid: state_map.get(eid))
+    hass.states.async_all = MagicMock(return_value=list(state_map.values()))
+    return hass
+
+
+def test_prefs_merge_helpers_and_diagnostics() -> None:
+    """Features #1, #4, #5, #6: prefs merge, HA helpers, and anonymized diagnostics."""
+    hass = _fake_hass()
+
+    # Merge plug links, volume cap, notifications, eco sensors
+    p = merge_user_prefs(
+        default_user_prefs(),
+        {
+            "plug_links": {"u1": {"power_entity": "sensor.lave_linge_power", "energy_entity": "sensor.lave_linge_energy"}},
+            "volume_caps": {"avr1": 60, "avr2": 100},
+            "notifications": {"enabled": True, "service": "notify.mobile_app_iphone", "on_finished": True, "on_alert": True},
+            "eco_sensors": {"solar_entity": "sensor.surplus_solaire", "tariff_entity": "sensor.edf_tarif"},
+        },
+    )
+    assert p["plug_links"]["u1"]["power_entity"] == "sensor.lave_linge_power"
+    assert p["volume_caps"] == {"avr1": 60}  # 100 = unlimited -> removed
+    assert p["notifications"]["enabled"] is True
+    assert p["eco_sensors"]["solar_entity"] == "sensor.surplus_solaire"
+
+    # Numeric state reader & helpers
+    assert read_numeric_state(hass, "sensor.lave_linge_power") == 1250.5
+    helpers = collect_ha_helpers(hass)
+    assert "notify.mobile_app_iphone" in helpers["notify_services"]
+    assert any(s["entity_id"] == "sensor.lave_linge_power" for s in helpers["power_sensors"])
+    assert any(s["entity_id"] == "sensor.surplus_solaire" for s in helpers["eco_candidates"])
+
+    # Sanitized diagnostics redacts secrets & entry_id
+    dev = ApplianceDevice(
+        uid="connectlife_123",
+        entry_id="secret_entry_99",
+        native_id="LONGNATIVEID1234",
+        brand="connectlife",
+        brand_display="ConnectLife",
+        adapter="ConnectLifeAdapter",
+        model="1b0560z0285j",
+        name="Réfrigérateur",
+        category=ApplianceCategory.REFRIGERATION,
+        extra={"access_token": "tok_secret", "user_email": "a@b.fr", "properties": {"refrigerator_temperature": 4}},
+    )
+    diag = sanitize_diagnostics(dev)
+    assert diag["entry_id"] == "***REDACTED***"
+    assert diag["native_id"] == "LONG***"
+    assert diag["extra"]["access_token"] == "***REDACTED***"
+    assert diag["extra"]["user_email"] == "***REDACTED***"
+    assert diag["extra"]["properties"]["refrigerator_temperature"] == 4
+
+
+def test_connectlife_and_liebherr_cold_controls() -> None:
+    """Feature #3: independent Fridge/Freezer numeric targets + Super Cool / Super Freeze."""
+    calls: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        status = 200
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return None
+        async def json(self, content_type=None): return {}
+        async def text(self): return "{}"
+
+    sess = MagicMock()
+    def _req(method, url, **kw):
+        calls.append({"method": method, "url": url, "json": kw.get("json")})
+        return _FakeResp()
+    sess.request = MagicMock(side_effect=_req)
+
+    # ConnectLife 026 fridge with fast_cooling / fast_freezing keys
+    cl = ConnectLifeAdapter(sess, {"token": "t"}, "e_cl")
+    dev = cl.normalize_appliance({
+        "puid": "CL-FRIDGE",
+        "deviceTypeCode": "026",
+        "offlineState": 1,
+        "statusList": {
+            "refrigerator_temperature": 4,
+            "freeze_temperature": -18,
+            "fast_cooling": 0,
+            "fast_freezing": 0,
+        },
+    })
+    assert "fridge_temp" in dev.extra["numeric_controls"]
+    assert "freezer_temp" in dev.extra["numeric_controls"]
+    asyncio.run(cl.async_execute_command("CL-FRIDGE", CMD_SET_NUMERIC, {"control": "freezer_temp", "value": -20}))
+    assert calls[-1]["json"]["properties"] == {"freeze_temperature": -20}
+    asyncio.run(cl.async_execute_command("CL-FRIDGE", CMD_SET_OPTION, {"option": "super_cool", "value": True}))
+    assert calls[-1]["json"]["properties"] == {"fast_cooling": 1}
+    asyncio.run(cl.async_execute_command("CL-FRIDGE", CMD_SET_OPTION, {"option": "super_freeze", "value": True}))
+    assert calls[-1]["json"]["properties"] == {"fast_freezing": 1}
+
+    # Liebherr fridge/freezer numeric controls & SuperCool / SuperFrost
+    lh = LiebherrAdapter(sess, {"host": "192.168.1.40", "api_key": "k"}, "e_lh")
+    asyncio.run(lh.async_execute_command("LH1", CMD_SET_NUMERIC, {"control": "freezer_temp", "value": -21}))
+    assert calls[-1]["url"].endswith("/devices/LH1/controls/2")
+    assert calls[-1]["json"]["target"] == -21
+    asyncio.run(lh.async_execute_command("LH1", CMD_SET_OPTION, {"option": "super_freeze", "value": True}))
+    assert calls[-1]["json"] == {"mode": "SuperFrost", "enabled": True}
+
+
+def test_coordinator_volume_cap_and_notifications() -> None:
+    """Features #2 & #4: server-side volume cap enforcement & automatic cycle/alert notifications."""
+    from custom_components.domolink_electromenager.coordinator import DomoLinkElectroCoordinator
+
+    hass = _fake_hass()
+    asyncio.run(
+        async_save_user_prefs(
+            hass,
+            {
+                "volume_caps": {"onkyo_1": 55},
+                "notifications": {
+                    "enabled": True,
+                    "service": "notify.mobile_app_iphone",
+                    "on_finished": True,
+                    "on_alert": True,
+                },
+            },
+        )
+    )
+
+    # Lightweight coordinator instance bypassing full HA DataUpdateCoordinator.__init__
+    coord = object.__new__(DomoLinkElectroCoordinator)
+    coord.hass = hass
+    coord.adapter = MagicMock()
+    coord.adapter.async_execute_command = AsyncMock()
+    coord.async_request_refresh = AsyncMock()
+    coord._prev_states = {}
+    coord._prev_alerts = {}
+
+    avr = ApplianceDevice(
+        uid="onkyo_1",
+        entry_id="e1",
+        native_id="192.168.1.21",
+        brand="onkyo",
+        brand_display="Onkyo",
+        adapter="OnkyoAdapter",
+        model="TX-NR656",
+        name="Ampli Onkyo",
+        category=ApplianceCategory.AVR,
+        extra={"volume_pct": 55, "volume_level": 0.55},
+    )
+    coord.data = {"onkyo_1": avr}
+
+    # 1. Volume cap clamps 85% -> 55%
+    asyncio.run(coord.async_execute_command("onkyo_1", CMD_SET_VOLUME, {"volume_pct": 85, "volume_level": 0.85}))
+    sent_params = coord.adapter.async_execute_command.call_args.args[2]
+    assert sent_params["volume_pct"] == 55
+    assert sent_params["volume_level"] == 0.55
+
+    # 2. Volume UP is blocked when already at cap 55%
+    coord.adapter.async_execute_command.reset_mock()
+    asyncio.run(coord.async_execute_command("onkyo_1", CMD_VOLUME_UP))
+    coord.adapter.async_execute_command.assert_not_called()
+
+    # 3. Notifications on running -> finished and on new alert
+    washer_run = ApplianceDevice(
+        uid="w1", entry_id="e2", native_id="W1", brand="miele", brand_display="Miele",
+        adapter="MieleAdapter", model="W1", name="Lave-linge", category=ApplianceCategory.LAUNDRY,
+        state="running", program_name="Coton", alerts=[],
+    )
+    asyncio.run(coord._async_process_notifications({"w1": washer_run}))
+    assert hass.services.async_call.call_count == 0
+
+    washer_done = ApplianceDevice(
+        uid="w1", entry_id="e2", native_id="W1", brand="miele", brand_display="Miele",
+        adapter="MieleAdapter", model="W1", name="Lave-linge", category=ApplianceCategory.LAUNDRY,
+        state="finished", program_name="Coton",
+        alerts=[ApplianceAlert(code="salt_low", severity="warning", message="Sel bas")],
+    )
+    asyncio.run(coord._async_process_notifications({"w1": washer_done}))
+    assert hass.services.async_call.call_count == 2  # 1 cycle finished + 1 new alert

@@ -335,6 +335,7 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     this._selectedUid = null;
     this._modalTab = "control"; // "control" | "telemetry" | "consumables" | "energy"
     this._scanOpen = false;
+    this._settingsOpen = false;
     this._scanning = false;
     this._scanResults = [];
     this._scanError = null;
@@ -632,12 +633,80 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     return items.sort((a, b) => a.consumable.remaining_pct - b.consumable.remaining_pct);
   }
 
+  async savePrefs(patch, successMsg = "Préférences enregistrées.") {
+    if (!this._hass) return;
+    try {
+      const res = await this._hass.callWS({
+        type: "domolink_electromenager/save_prefs",
+        prefs: patch,
+      });
+      if (this._data && res?.user_prefs) {
+        this._data.user_prefs = res.user_prefs;
+      }
+      this._showToast(successMsg, "success");
+      await this.fetchDashboard(true);
+    } catch (err) {
+      this._showToast(err?.message || "Impossible d'enregistrer les préférences.", "error");
+    }
+  }
+
+  async copyDiagnostics(app) {
+    if (!this._hass || !app) return;
+    try {
+      const res = await this._hass.callWS({
+        type: "domolink_electromenager/get_diagnostics",
+        uid: app.uid,
+      });
+      const text = JSON.stringify(res?.diagnostics || app, null, 2);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        this._showToast(`Diagnostic anonymisé copié (${app.name})`, "success");
+      } else {
+        window.prompt("Copiez ce diagnostic JSON :", text);
+      }
+    } catch (err) {
+      this._showToast(err?.message || "Impossible de générer le diagnostic.", "error");
+    }
+  }
+
   _getSolarSuggestion() {
     const hour = new Date().getHours();
     const appliances = this._data?.appliances || [];
     const deferrable = appliances.filter(
       (a) => (a.category === "laundry" || a.category === "dishwasher") && a.state === "idle"
     );
+    const eco = this._data?.eco_live || {};
+    if (eco.solar_w !== undefined && eco.solar_w !== null && Number(eco.solar_w) >= 600) {
+      const w = Math.round(Number(eco.solar_w));
+      return {
+        badge: `☀️ Surplus ${w} W`,
+        text: deferrable.length
+          ? `${deferrable.length} appareil(s) prêt(s) : surplus solaire actif (${w} W), moment idéal pour lancer un cycle !`
+          : `Surplus photovoltaïque en direct : ${w} W disponibles.`,
+        tone: "solar",
+      };
+    }
+    if (eco.tariff) {
+      const tLow = String(eco.tariff).toLowerCase();
+      if (tLow.includes("hc") || tLow.includes("creus") || tLow.includes("bleu")) {
+        return {
+          badge: `⚡ Tarif ${eco.tariff}`,
+          text: deferrable.length
+            ? `Tarif avantageux (${eco.tariff}) : ${deferrable.length} appareil(s) prêt(s) à démarrer.`
+            : `Tarif actif : ${eco.tariff} — consommation optimisée.`,
+          tone: "offpeak",
+        };
+      }
+      if (tLow.includes("rouge") || tLow.includes("hp") || tLow.includes("plein")) {
+        return {
+          badge: `⚠️ Tarif ${eco.tariff}`,
+          text: deferrable.length
+            ? `Tarif élevé (${eco.tariff}) : utilisez le départ différé pour vos ${deferrable.length} appareil(s).`
+            : `Tarif actif : ${eco.tariff} — privilégiez le départ différé.`,
+          tone: "neutral",
+        };
+      }
+    }
     if (hour >= 11 && hour <= 15) {
       return {
         badge: "Pic Solaire",
@@ -1434,6 +1503,9 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
             <button class="btn" id="btn-scan" title="Scanner le réseau local et ajouter un hub">
               <span class="${this._scanning ? "spin" : ""}">🔍</span> Scanner
             </button>
+            <button class="btn" id="btn-settings" title="Notifications, capteurs Solaire / Heures Creuses">
+              ⚙️ Réglages
+            </button>
             <button class="btn" id="btn-holiday" title="Activer le mode Vacances sur les réfrigérateurs compatibles">
               ✈️ Mode Vacances
             </button>
@@ -1564,6 +1636,7 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
 
       ${selectedApp ? this._renderModal(selectedApp) : ""}
       ${this._scanOpen ? this._renderScanModal() : ""}
+      ${this._settingsOpen ? this._renderSettingsModal() : ""}
       ${this._toast ? `<div class="toast ${esc(this._toast.type)}">${esc(this._toast.message)}</div>` : ""}
     `;
 
@@ -1626,8 +1699,13 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         snippets.push(`🎵 ${app.extra.audio_format}`);
       }
     }
-    if (app.power_w) {
+    if (app.plug_power_w !== undefined && app.plug_power_w !== null) {
+      snippets.push(`⚡ ${Math.round(Number(app.plug_power_w))} W`);
+    } else if (app.power_w) {
       snippets.push(`⚡ ${app.power_w} W`);
+    }
+    if (app.plug_energy_kwh !== undefined && app.plug_energy_kwh !== null) {
+      snippets.push(`🔋 ${Number(app.plug_energy_kwh).toLocaleString("fr-FR")} kWh`);
     }
 
     let quickBtnHtml = "";
@@ -1765,6 +1843,93 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     `;
   }
 
+  _renderSettingsModal() {
+    const prefs = this._data?.user_prefs || {};
+    const notif = prefs.notifications || {};
+    const eco = prefs.eco_sensors || {};
+    const helpers = this._data?.ha_helpers || {};
+    const notifyServices = helpers.notify_services || [];
+    const ecoCandidates = helpers.eco_candidates || [];
+    const powerSensors = helpers.power_sensors || [];
+    const solarOpts = [...ecoCandidates, ...powerSensors].filter(
+      (item, idx, arr) => arr.findIndex((x) => x.entity_id === item.entity_id) === idx
+    );
+
+    return `
+      <div class="modal-backdrop" id="settings-backdrop">
+        <div class="modal" role="dialog" aria-modal="true" style="max-width:640px">
+          <div class="modal-header">
+            <div>
+              <div class="card-title" style="font-size:1.1rem">⚙️ Réglages DomoLink Électroménager</div>
+              <div class="card-sub">Notifications automatiques &amp; Capteurs Solaire / Heures Creuses</div>
+            </div>
+            <button class="btn btn-sm" id="settings-close" aria-label="Fermer">✕</button>
+          </div>
+          <div class="modal-body">
+            <div class="panel-box">
+              <h4>🔔 Notifications automatiques (fin de cycle &amp; alertes)</h4>
+              <div class="control-grid">
+                <div class="field">
+                  <label>Activer les notifications</label>
+                  <select id="pref-notif-enabled">
+                    <option value="true" ${notif.enabled ? "selected" : ""}>Activées</option>
+                    <option value="false" ${!notif.enabled ? "selected" : ""}>Désactivées</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Service de notification HA</label>
+                  <input id="pref-notif-service" list="dl-notify-list" placeholder="notify.mobile_app_..." value="${esc(notif.service || "")}" />
+                  <datalist id="dl-notify-list">
+                    ${notifyServices.map((s) => `<option value="${esc(s)}"></option>`).join("")}
+                  </datalist>
+                </div>
+                <div class="field">
+                  <label>Fin de cycle</label>
+                  <select id="pref-notif-finished">
+                    <option value="true" ${notif.on_finished !== false ? "selected" : ""}>Oui</option>
+                    <option value="false" ${notif.on_finished === false ? "selected" : ""}>Non</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Alertes critiques (porte, sel, filtre…)</label>
+                  <select id="pref-notif-alert">
+                    <option value="true" ${notif.on_alert !== false ? "selected" : ""}>Oui</option>
+                    <option value="false" ${notif.on_alert === false ? "selected" : ""}>Non</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel-box">
+              <h4>☀️ Éco-Conseil connecté (Solaire &amp; Heures Creuses / Tempo)</h4>
+              <div class="control-grid">
+                <div class="field">
+                  <label>Capteur surplus / production solaire (W)</label>
+                  <input id="pref-eco-solar" list="dl-solar-list" placeholder="sensor.surplus_solaire" value="${esc(eco.solar_entity || "")}" />
+                  <datalist id="dl-solar-list">
+                    ${solarOpts.map((s) => `<option value="${esc(s.entity_id)}">${esc(s.name)}</option>`).join("")}
+                  </datalist>
+                </div>
+                <div class="field">
+                  <label>Capteur tarif / Tempo / Heures Creuses</label>
+                  <input id="pref-eco-tariff" list="dl-tariff-list" placeholder="sensor.domolink_edf_tarif" value="${esc(eco.tariff_entity || "")}" />
+                  <datalist id="dl-tariff-list">
+                    ${ecoCandidates.map((s) => `<option value="${esc(s.entity_id)}">${esc(s.name)}</option>`).join("")}
+                  </datalist>
+                </div>
+              </div>
+            </div>
+
+            <div class="btn-row" style="justify-content:flex-end">
+              <button class="btn" id="settings-cancel">Fermer</button>
+              <button class="btn btn-primary" id="settings-save">💾 Enregistrer</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   _renderModal(app) {
     const brandColor = BRAND_COLORS[app.brand] || "#38bdf8";
     const conn = CONNECTION_LABELS[app.connection_mode] || CONNECTION_LABELS.cloud_rest;
@@ -1785,7 +1950,10 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
                 </div>
               </div>
             </div>
-            <button class="btn btn-sm" id="modal-close" aria-label="Fermer">✕</button>
+            <div style="display:flex;gap:8px;align-items:center">
+              <button class="btn btn-sm" id="modal-copy-diag" title="Copier le diagnostic JSON anonymisé pour le support">📋 Diagnostic</button>
+              <button class="btn btn-sm" id="modal-close" aria-label="Fermer">✕</button>
+            </div>
           </div>
 
           <div class="modal-tabs">
@@ -1865,13 +2033,22 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
 
       ${isMultimedia && volPct !== null ? `
         <div class="panel-box">
-          <h4>Volume &amp; Audio (${isMuted ? "Muet" : `${volPct}%`})</h4>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap">
+            <h4 style="margin:0">Volume &amp; Audio (${isMuted ? "Muet" : `${volPct}%`}${app.volume_cap ? ` • 🔒 Plafond ${app.volume_cap}%` : ""})</h4>
+            <div style="display:flex;align-items:center;gap:6px;font-size:0.78rem;color:#94a3b8">
+              <label for="ctrl-vol-cap">🔒 Plafond max :</label>
+              <select id="ctrl-vol-cap" style="background:#0f172a;border:1px solid rgba(148,163,184,0.28);color:#f8fafc;border-radius:6px;padding:3px 6px;font-size:0.78rem">
+                <option value="100" ${!app.volume_cap || app.volume_cap >= 100 ? "selected" : ""}>100 % (Illimité)</option>
+                ${[80, 70, 60, 50, 40, 30, 20].map((c) => `<option value="${c}" ${Number(app.volume_cap) === c ? "selected" : ""}>${c} %</option>`).join("")}
+              </select>
+            </div>
+          </div>
           <div class="mm-vol-row">
             <button class="btn modal-cmd-mute" data-muted="${isMuted ? "false" : "true"}">
               ${isMuted ? "🔇 Réactiver le son" : "🔊 Couper le son"}
             </button>
             <button class="btn modal-cmd" data-cmd="volume_down" title="Baisser">➖</button>
-            <input type="range" id="ctrl-volume" class="mm-slider" min="0" max="100" value="${volPct}" />
+            <input type="range" id="ctrl-volume" class="mm-slider" min="0" max="${app.volume_cap ? Number(app.volume_cap) : 100}" value="${Math.min(volPct, app.volume_cap ? Number(app.volume_cap) : 100)}" />
             <span id="ctrl-volume-val" style="min-width:42px;text-align:right;font-weight:600;color:#f8fafc">${volPct}%</span>
             <button class="btn modal-cmd" data-cmd="volume_up" title="Monter">➕</button>
           </div>
@@ -1924,9 +2101,9 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         </div>
       ` : ""}
 
-      ${isMultimedia && Object.keys(numericControls).length > 0 ? `
+      ${(isMultimedia || isRefrig) && Object.keys(numericControls).length > 0 ? `
         <div class="panel-box">
-          <h4>Réglages Audio, EQ &amp; Zones</h4>
+          <h4>${isRefrig ? "Réglages Températures & Zones" : "Réglages Audio, EQ & Zones"}</h4>
           <div class="mm-num-grid">
             ${Object.entries(numericControls).map(([k, meta]) => `
               <div class="mm-num-item">
@@ -2160,14 +2337,44 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
 
   _renderModalEnergy(app) {
     const alerts = app.alerts || [];
+    const plugLink = (this._data?.user_prefs?.plug_links || {})[app.uid] || {};
+    const helpers = this._data?.ha_helpers || {};
+    const powerSensors = helpers.power_sensors || [];
+    const energySensors = helpers.energy_sensors || [];
+    const effPower = app.plug_power_w ?? app.power_w;
+    const effEnergy = app.plug_energy_kwh ?? app.energy_kwh_total;
     return `
       <div class="panel-box">
         <h4>Énergie &amp; Eau</h4>
         <div class="kv-grid">
-          <div class="kv-item"><div class="kv-k">Puissance instantanée</div><div class="kv-v">${app.power_w ?? "—"} W</div></div>
+          <div class="kv-item"><div class="kv-k">Puissance instantanée</div><div class="kv-v">${effPower ?? "—"} W</div></div>
           <div class="kv-item"><div class="kv-k">Énergie (cycle)</div><div class="kv-v">${app.energy_kwh_cycle ?? "—"} kWh</div></div>
-          <div class="kv-item"><div class="kv-k">Énergie (totale)</div><div class="kv-v">${app.energy_kwh_total ?? "—"} kWh</div></div>
-          <div class="kv-item"><div class="kv-k">Eau (cycle)</div><div class="kv-v">${app.water_l_cycle ?? "—"} L</div></div>
+          <div class="kv-item"><div class="kv-k">Énergie (totale)</div><div class="kv-v">${effEnergy ?? "—"} kWh</div></div>
+          ${app.category !== "refrigeration" ? `<div class="kv-item"><div class="kv-k">Eau (cycle)</div><div class="kv-v">${app.water_l_cycle ?? "—"} L</div></div>` : ""}
+        </div>
+      </div>
+
+      <div class="panel-box">
+        <h4>🔌 Associer une prise connectée (optionnel)</h4>
+        <div class="control-grid">
+          <div class="field">
+            <label>Capteur puissance (W)</label>
+            <input id="plug-power-entity" list="dl-power-list" placeholder="sensor.prise_power" value="${esc(plugLink.power_entity || "")}" />
+            <datalist id="dl-power-list">
+              ${powerSensors.map((s) => `<option value="${esc(s.entity_id)}">${esc(s.name)}</option>`).join("")}
+            </datalist>
+          </div>
+          <div class="field">
+            <label>Capteur énergie cumulée (kWh)</label>
+            <input id="plug-energy-entity" list="dl-energy-list" placeholder="sensor.prise_energy" value="${esc(plugLink.energy_entity || "")}" />
+            <datalist id="dl-energy-list">
+              ${energySensors.map((s) => `<option value="${esc(s.entity_id)}">${esc(s.name)}</option>`).join("")}
+            </datalist>
+          </div>
+        </div>
+        <div class="btn-row" style="margin-top:10px">
+          <button class="btn btn-primary btn-sm" id="btn-save-plug">💾 Enregistrer la prise</button>
+          ${(plugLink.power_entity || plugLink.energy_entity) ? `<button class="btn btn-sm" id="btn-clear-plug">Dissocier</button>` : ""}
         </div>
       </div>
 
@@ -2193,6 +2400,37 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
 
     root.getElementById("btn-refresh")?.addEventListener("click", () => this.fetchDashboard());
     root.getElementById("btn-scan")?.addEventListener("click", () => this.openNetworkScan());
+    root.getElementById("btn-settings")?.addEventListener("click", () => {
+      this._settingsOpen = true;
+      this.render();
+    });
+    if (this._settingsOpen) {
+      const closeSettings = () => {
+        this._settingsOpen = false;
+        this.render();
+      };
+      root.getElementById("settings-close")?.addEventListener("click", closeSettings);
+      root.getElementById("settings-cancel")?.addEventListener("click", closeSettings);
+      root.getElementById("settings-backdrop")?.addEventListener("click", (e) => {
+        if (e.target.id === "settings-backdrop") closeSettings();
+      });
+      root.getElementById("settings-save")?.addEventListener("click", async () => {
+        await this.savePrefs({
+          notifications: {
+            enabled: root.getElementById("pref-notif-enabled")?.value === "true",
+            service: root.getElementById("pref-notif-service")?.value || "",
+            on_finished: root.getElementById("pref-notif-finished")?.value === "true",
+            on_alert: root.getElementById("pref-notif-alert")?.value === "true",
+          },
+          eco_sensors: {
+            solar_entity: root.getElementById("pref-eco-solar")?.value || "",
+            tariff_entity: root.getElementById("pref-eco-tariff")?.value || "",
+          },
+        });
+        this._settingsOpen = false;
+        this.render();
+      });
+    }
     root.getElementById("btn-holiday")?.addEventListener("click", () => this.triggerHolidayMode());
 
     root.getElementById("scan-close")?.addEventListener("click", () => {
@@ -2408,6 +2646,30 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         btn.addEventListener("click", () => {
           this.sendCommand(selectedApp, "start", { rooms: [btn.dataset.room] });
         });
+      });
+      root.getElementById("modal-copy-diag")?.addEventListener("click", () => {
+        this.copyDiagnostics(selectedApp);
+      });
+      root.getElementById("ctrl-vol-cap")?.addEventListener("change", (e) => {
+        const cap = Number(e.target.value);
+        this.savePrefs(
+          { volume_caps: { [selectedApp.uid]: cap >= 100 ? null : cap } },
+          cap >= 100 ? "Plafond volume désactivé." : `Plafond volume fixé à ${cap}%`
+        );
+      });
+      root.getElementById("btn-save-plug")?.addEventListener("click", () => {
+        const pEnt = root.getElementById("plug-power-entity")?.value || "";
+        const eEnt = root.getElementById("plug-energy-entity")?.value || "";
+        this.savePrefs(
+          { plug_links: { [selectedApp.uid]: { power_entity: pEnt, energy_entity: eEnt } } },
+          "Prise connectée associée."
+        );
+      });
+      root.getElementById("btn-clear-plug")?.addEventListener("click", () => {
+        this.savePrefs(
+          { plug_links: { [selectedApp.uid]: null } },
+          "Prise connectée dissociée."
+        );
       });
       root.querySelectorAll(".modal-reset-cons").forEach((btn) => {
         btn.addEventListener("click", () => {

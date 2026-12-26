@@ -10,6 +10,7 @@ from ..const import (
     CMD_POWER_ON,
     CMD_RESET_CONSUMABLE,
     CMD_SET_CHILD_LOCK,
+    CMD_SET_NUMERIC,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_SET_TEMPERATURE,
@@ -305,6 +306,8 @@ class LiebherrAdapter(BaseApplianceAdapter):
             supported_options={
                 "mode": list(LIEBHERR_MODES),
                 "holiday": ["true", "false"],
+                "super_cool": ["true", "false"],
+                "super_freeze": ["true", "false"],
             },
             consumables=consumables,
             alerts=alerts,
@@ -313,6 +316,32 @@ class LiebherrAdapter(BaseApplianceAdapter):
                 "modes": modes,
                 "humidity": humidity,
                 "auto_door": raw.get("autoDoorMode"),
+                "numeric_controls": {
+                    "fridge_temp": {
+                        "label": "Cible Réfrigérateur",
+                        "value": int(round(primary_target_temp)) if primary_target_temp is not None else 4,
+                        "min": int(primary_min_temp) if primary_min_temp is not None else 2,
+                        "max": int(primary_max_temp) if primary_max_temp is not None else 9,
+                        "step": 1,
+                        "unit": "°C",
+                    },
+                    **(
+                        {
+                            "freezer_temp": {
+                                "label": "Cible Congélateur",
+                                "value": int(round(zones[1]["target_temp"]))
+                                if zones[1].get("target_temp") is not None
+                                else -18,
+                                "min": -26,
+                                "max": -15,
+                                "step": 1,
+                                "unit": "°C",
+                            }
+                        }
+                        if len(zones) >= 2
+                        else {}
+                    ),
+                },
             },
         )
 
@@ -332,6 +361,25 @@ class LiebherrAdapter(BaseApplianceAdapter):
                 {"target": temp, "unit": params.get("unit", "C")},
             )
             return
+
+        if command == CMD_SET_NUMERIC:
+            ctrl = str(params.get("control", ""))
+            val = float(params.get("value", 0))
+            if ctrl == "fridge_temp":
+                await self._request(
+                    "POST",
+                    f"/devices/{appliance_id}/controls/1",
+                    {"target": max(2, min(9, int(round(val)))), "unit": "C"},
+                )
+                return
+            if ctrl == "freezer_temp":
+                await self._request(
+                    "POST",
+                    f"/devices/{appliance_id}/controls/2",
+                    {"target": max(-26, min(-15, int(round(val)))), "unit": "C"},
+                )
+                return
+            raise ValueError(f"Unsupported Liebherr numeric control: {ctrl}")
 
         if command == CMD_SET_CHILD_LOCK:
             await self._request(
@@ -353,6 +401,10 @@ class LiebherrAdapter(BaseApplianceAdapter):
             mode = params.get("option") or params.get("mode") or params.get("program")
             if str(mode).lower() == "holiday":
                 mode = "HolidayMode"
+            elif str(mode).lower() == "super_cool":
+                mode = "SuperCool"
+            elif str(mode).lower() == "super_freeze":
+                mode = "SuperFrost"
             elif str(mode).lower() == "auto_door":
                 mode = "AutoDoor"
             elif str(mode).lower() == "presentation_light":

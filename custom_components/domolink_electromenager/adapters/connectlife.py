@@ -22,6 +22,7 @@ from ..const import (
     CMD_RESET_CONSUMABLE,
     CMD_SET_CHILD_LOCK,
     CMD_SET_DELAY_START,
+    CMD_SET_NUMERIC,
     CMD_SET_OPTION,
     CMD_SET_PROGRAM,
     CMD_SET_TEMPERATURE,
@@ -452,6 +453,41 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
             extra["zones"] = zones
             category = ApplianceCategory.REFRIGERATION
 
+        if category == ApplianceCategory.REFRIGERATION:
+            num_ctrls: dict[str, dict[str, Any]] = {}
+            if "refrigerator_temperature" in status or "FridgeTargetTemp" in status:
+                cur_f = _temp("refrigerator_temperature", "FridgeTargetTemp")
+                num_ctrls["fridge_temp"] = {
+                    "label": "Cible Réfrigérateur",
+                    "value": int(round(cur_f)) if cur_f is not None else 4,
+                    "min": 2,
+                    "max": 8,
+                    "step": 1,
+                    "unit": "°C",
+                }
+            if "freeze_temperature" in status or "FreezerTargetTemp" in status:
+                cur_z = _temp("freeze_temperature", "FreezerTargetTemp")
+                num_ctrls["freezer_temp"] = {
+                    "label": "Cible Congélateur",
+                    "value": int(round(cur_z)) if cur_z is not None else -18,
+                    "min": -24,
+                    "max": -15,
+                    "step": 1,
+                    "unit": "°C",
+                }
+            if "variation_temperature" in status or "ConvertTemp" in status:
+                cur_v = _temp("variation_temperature", "ConvertTemp")
+                num_ctrls["convertible_temp"] = {
+                    "label": "Cible Zone convertible",
+                    "value": int(round(cur_v)) if cur_v is not None else 0,
+                    "min": -18,
+                    "max": 5,
+                    "step": 1,
+                    "unit": "°C",
+                }
+            if num_ctrls:
+                extra["numeric_controls"] = num_ctrls
+
         supported_options: dict[str, list[str]] = {}
         if category == ApplianceCategory.REFRIGERATION:
             supported_options["holiday"] = ["true", "false"]
@@ -464,9 +500,10 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
             supported_options["auto_door_open"] = ["true", "false"]
             supported_options["speed_wash"] = ["true", "false"]
 
-        is_fridge_026 = "refrigerator_temperature" in status
+        is_fridge_026 = "refrigerator_temperature" in status or "freeze_temperature" in status
         if is_fridge_026:
             self.__dict__.setdefault("_fridges", set()).add(puid)
+            self.__dict__.setdefault("_status_keys", {})[puid] = set(status.keys())
 
         rem_min = status.get("RemainingTime")
         target_temp = status.get("TargetTemperature") or (zones[0]["target_temp"] if zones else None)
@@ -535,6 +572,21 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
                 props = {"refrigerator_temperature": max(2, min(8, int(round(float(temperature)))))}
             else:
                 props = {"TargetTemperature": temperature}
+        elif command == CMD_SET_NUMERIC:
+            ctrl = str(params.get("control", ""))
+            val = float(params.get("value", 0))
+            is_026 = appliance_id in getattr(self, "_fridges", set())
+            if ctrl == "fridge_temp":
+                t = max(2, min(8, int(round(val))))
+                props = {"refrigerator_temperature" if is_026 else "FridgeTargetTemp": t}
+            elif ctrl == "freezer_temp":
+                t = max(-24, min(-15, int(round(val))))
+                props = {"freeze_temperature" if is_026 else "FreezerTargetTemp": t}
+            elif ctrl == "convertible_temp":
+                t = max(-18, min(5, int(round(val))))
+                props = {"variation_temperature" if is_026 else "ConvertTemp": t}
+            else:
+                raise ValueError(f"Unsupported ConnectLife numeric control: {ctrl}")
         elif command == CMD_SET_DELAY_START:
             mins = int(params["seconds"]) // 60 if "seconds" in params else int(params.get("minutes", 0))
             props = {"DryerSmartDelay": mins}
@@ -546,10 +598,18 @@ class ConnectLifeAdapter(WineCooler3ZoneMixin, BaseApplianceAdapter):
             opt = str(params.get("option", ""))
             val = params.get("value")
             is_true = 1 if (str(val).lower() in ("true", "1", "on") or val is True) else 0
+            known_keys = getattr(self, "_status_keys", {}).get(appliance_id, set())
+
+            def _pick_key(candidates: tuple[str, ...], fallback: str) -> str:
+                for c in candidates:
+                    if c in known_keys:
+                        return c
+                return fallback
+
             opt_map = {
-                "holiday": ("HolidayMode", is_true),
-                "super_cool": ("SuperCool", is_true),
-                "super_freeze": ("SuperFreeze", is_true),
+                "holiday": (_pick_key(("holiday_mode", "HolidayMode"), "HolidayMode"), is_true),
+                "super_cool": (_pick_key(("fast_cooling", "super_cool", "SuperCool"), "SuperCool"), is_true),
+                "super_freeze": (_pick_key(("fast_freezing", "super_freeze", "SuperFreeze"), "SuperFreeze"), is_true),
                 "steam_mode": ("SteamMode", is_true),
                 "anti_crease": ("AntiCrease", is_true),
                 "auto_door_open": ("AutoDoorOpen", is_true),

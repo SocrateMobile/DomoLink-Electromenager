@@ -27,6 +27,13 @@ from .const import (
 from .coordinator import DomoLinkElectroCoordinator
 from .entity import build_hub_device_info
 from .models import ApplianceRegistry
+from .prefs import (
+    async_load_user_prefs,
+    async_save_user_prefs,
+    collect_ha_helpers,
+    read_numeric_state,
+    sanitize_diagnostics,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -121,6 +128,44 @@ async def ws_get_dashboard(
             default_grouping = entry.options[CONF_DEFAULT_GROUPING]
             break
 
+    user_prefs = await async_load_user_prefs(hass)
+    plug_links = user_prefs.get("plug_links") or {}
+    vol_caps = user_prefs.get("volume_caps") or {}
+    extra_power_w = 0.0
+    for app in payload.get("appliances") or []:
+        uid = app.get("uid", "")
+        link = plug_links.get(uid)
+        if isinstance(link, dict):
+            p_val = read_numeric_state(hass, str(link.get("power_entity") or ""))
+            e_val = read_numeric_state(hass, str(link.get("energy_entity") or ""))
+            if p_val is not None:
+                app["plug_power_w"] = round(p_val, 1)
+                if not app.get("power_w"):
+                    extra_power_w += p_val
+            if e_val is not None:
+                app["plug_energy_kwh"] = round(e_val, 2)
+        if uid in vol_caps:
+            app["volume_cap"] = int(vol_caps[uid])
+
+    if extra_power_w > 0 and isinstance(payload.get("kpis"), dict):
+        payload["kpis"]["total_power_w"] = round(
+            float(payload["kpis"].get("total_power_w") or 0) + extra_power_w, 1
+        )
+
+    eco_prefs = user_prefs.get("eco_sensors") or {}
+    eco_live: dict[str, Any] = {}
+    solar_eid = str(eco_prefs.get("solar_entity") or "")
+    tariff_eid = str(eco_prefs.get("tariff_entity") or "")
+    if solar_eid:
+        eco_live["solar_w"] = read_numeric_state(hass, solar_eid)
+    if tariff_eid and getattr(hass, "states", None) is not None:
+        st = hass.states.get(tariff_eid)
+        if st is not None:
+            eco_live["tariff"] = str(getattr(st, "state", ""))
+
+    payload["user_prefs"] = user_prefs
+    payload["eco_live"] = eco_live
+    payload["ha_helpers"] = collect_ha_helpers(hass)
     payload["default_grouping"] = default_grouping
     payload["brands"] = {
         key: {
@@ -302,6 +347,50 @@ async def ws_add_discovered_hub(
     )
 
 
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/save_prefs",
+        vol.Required("prefs"): dict,
+    }
+)
+@websocket_api.async_response
+async def ws_save_prefs(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Persist user preferences (plug links, volume caps, notifications, eco sensors)."""
+    updated = await async_save_user_prefs(hass, msg["prefs"])
+    connection.send_result(msg["id"], {"ok": True, "user_prefs": updated})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/get_diagnostics",
+        vol.Required("uid"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_get_diagnostics(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return anonymized JSON diagnostics for a specific appliance."""
+    domain_data = _get_domain_data(hass)
+    registry: ApplianceRegistry = domain_data["registry"]
+    uid = str(msg["uid"])
+    target = None
+    for coord in registry._coordinators.values():
+        if coord.data and uid in coord.data:
+            target = coord.data[uid]
+            break
+    if target is None:
+        connection.send_error(msg["id"], "not_found", f"Appliance {uid} not found")
+        return
+    connection.send_result(msg["id"], {"diagnostics": sanitize_diagnostics(target)})
+
+
 @callback
 def _async_register_ws_commands(hass: HomeAssistant) -> None:
     """Register WebSocket commands once per Home Assistant instance."""
@@ -312,6 +401,8 @@ def _async_register_ws_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_command)
     websocket_api.async_register_command(hass, ws_scan_network)
     websocket_api.async_register_command(hass, ws_add_discovered_hub)
+    websocket_api.async_register_command(hass, ws_save_prefs)
+    websocket_api.async_register_command(hass, ws_get_diagnostics)
     domain_data["ws_registered"] = True
 
 
@@ -334,6 +425,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await coordinator.async_config_entry_first_refresh()
 
+    await async_load_user_prefs(hass)
     registry.register_coordinator(entry.entry_id, coordinator)
     _async_register_ws_commands(hass)
     await async_sync_sidebar_panel(hass, registry.any_sidebar_enabled())

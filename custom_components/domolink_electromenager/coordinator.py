@@ -26,6 +26,7 @@ from .const import (
     DOMAIN,
 )
 from .models import ApplianceDevice
+from .prefs import get_cached_user_prefs
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -83,6 +84,8 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
                 dict(entry.data),
                 entry.entry_id,
             )
+        self._prev_states: dict[str, str] = {}
+        self._prev_alerts: dict[str, set[str]] = {}
 
     @property
     def show_sidebar_panel(self) -> bool:
@@ -129,7 +132,74 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
         except (AdapterConnectionError, aiohttp.ClientError, TimeoutError) as err:
             raise UpdateFailed(f"Communication error with {self.brand}: {err}") from err
 
-        return {dev.uid: dev for dev in devices}
+        result = {dev.uid: dev for dev in devices}
+        await self._async_process_notifications(result)
+        return result
+
+    async def _async_process_notifications(
+        self, devices: dict[str, ApplianceDevice]
+    ) -> None:
+        """Emit optional HA mobile notifications on cycle completion or new alerts."""
+        prefs = get_cached_user_prefs(self.hass)
+        notif = prefs.get("notifications") or {}
+        enabled = bool(notif.get("enabled"))
+        service_full = str(notif.get("service") or "").strip()
+        on_finished = bool(notif.get("on_finished", True))
+        on_alert = bool(notif.get("on_alert", True))
+
+        active_states = {"running", "cleaning", "preheating", "delayed"}
+
+        for uid, dev in devices.items():
+            prev_state = self._prev_states.get(uid)
+            prev_alert_codes = self._prev_alerts.get(uid)
+            cur_alert_codes = {a.code for a in (dev.alerts or [])}
+
+            if enabled and service_full:
+                if (
+                    on_finished
+                    and prev_state in active_states
+                    and dev.state == "finished"
+                ):
+                    await self._async_send_notification(
+                        service_full,
+                        f"Cycle terminé — {dev.name}",
+                        f"{dev.name} ({dev.brand_display}) a terminé son cycle"
+                        + (f" ({dev.program_name})." if dev.program_name else "."),
+                    )
+
+                if on_alert and prev_alert_codes is not None:
+                    new_alerts = [
+                        a for a in (dev.alerts or []) if a.code not in prev_alert_codes
+                    ]
+                    if new_alerts:
+                        msgs = ", ".join(a.message for a in new_alerts)
+                        await self._async_send_notification(
+                            service_full,
+                            f"Alerte — {dev.name}",
+                            f"{dev.name} ({dev.brand_display}) : {msgs}",
+                        )
+
+            self._prev_states[uid] = dev.state
+            self._prev_alerts[uid] = cur_alert_codes
+
+    async def _async_send_notification(
+        self, service_full: str, title: str, message: str
+    ) -> None:
+        services = getattr(self.hass, "services", None)
+        if services is None or not hasattr(services, "async_call"):
+            return
+        domain, _, srv = service_full.partition(".")
+        if not srv:
+            domain, srv = "notify", domain
+        try:
+            await services.async_call(
+                domain,
+                srv,
+                {"title": title, "message": message},
+                blocking=False,
+            )
+        except Exception as err:  # pragma: no cover - defensive
+            _LOGGER.warning("Notification %s failed: %s", service_full, err)
 
     async def async_execute_command(
         self,
@@ -143,6 +213,32 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
         if dev is not None:
             target_id = dev.native_id
 
+        # Enforce optional per-device volume safety ceiling (v1.7.0)
+        prefs = get_cached_user_prefs(self.hass)
+        vol_cap = (prefs.get("volume_caps") or {}).get(appliance_id)
+        if vol_cap is not None:
+            cap = max(10, min(100, int(vol_cap)))
+            if command == CMD_SET_VOLUME:
+                params = dict(params or {})
+                if "volume_pct" in params and params["volume_pct"] is not None:
+                    params["volume_pct"] = min(cap, int(round(float(params["volume_pct"]))))
+                if "volume_level" in params and params["volume_level"] is not None:
+                    params["volume_level"] = min(cap / 100.0, float(params["volume_level"]))
+                if "volume" in params and params["volume"] is not None:
+                    v = float(params["volume"])
+                    params["volume"] = min(cap / 100.0, v) if v <= 1.0 else min(cap, int(round(v)))
+            elif command == CMD_VOLUME_UP and dev is not None:
+                cur_pct = dev.extra.get("volume_pct")
+                if cur_pct is None and dev.extra.get("volume_level") is not None:
+                    cur_pct = int(round(float(dev.extra["volume_level"]) * 100))
+                if cur_pct is not None and int(cur_pct) >= cap:
+                    _LOGGER.info(
+                        "Volume up blocked for %s: already at safety cap %d%%",
+                        appliance_id,
+                        cap,
+                    )
+                    return
+
         try:
             await self.adapter.async_execute_command(target_id, command, params)
         except ValueError:
@@ -152,7 +248,8 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
                     cur_pct = int(round(float(dev.extra["volume_level"]) * 100))
                 cur = int(cur_pct) if cur_pct is not None else 20
                 step = 3 if command == CMD_VOLUME_UP else -3
-                new_pct = max(0, min(100, cur + step))
+                upper = int(vol_cap) if vol_cap is not None else 100
+                new_pct = max(0, min(upper, cur + step))
                 await self.adapter.async_execute_command(
                     target_id, CMD_SET_VOLUME, {"volume_pct": new_pct}
                 )
