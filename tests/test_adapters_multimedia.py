@@ -541,3 +541,124 @@ def test_v160_full_endpoints_coverage() -> None:
     assert JblOneAdapter(_mock_session([]), {"host": "192.168.1.92"}, "e_jbl").brand_key == "jbl"
     assert HarmanKardonAdapter(_mock_session([]), {"host": "192.168.1.93"}, "e_hk").brand_key == "harman_kardon"
     assert MarshallAdapter(_mock_session([]), {"host": "192.168.1.94"}, "e_ma").brand_key == "marshall"
+
+
+def test_tcl_android_tv_remote_v2():
+    """Verify TclTvAdapter Android TV Remote v2 pairing, state, and commands (credit: Patrick GERARD)."""
+    from custom_components.domolink_electromenager.adapters.multimedia_more import TclTvAdapter
+    from custom_components.domolink_electromenager.const import (
+        CMD_POWER_OFF,
+        CMD_SELECT_SOURCE,
+        CMD_SEND_KEY,
+        CMD_SET_MUTE,
+        CONF_TV_CERTFILE,
+        CONF_TV_KEYFILE,
+        CONF_TV_PROTOCOL,
+        TV_PROTOCOL_ANDROID,
+    )
+
+    class _FakeCannotConnect(Exception):
+        pass
+
+    class _FakeConnectionClosed(Exception):
+        pass
+
+    class _FakeInvalidAuth(Exception):
+        pass
+
+    class _FakeRemote:
+        def __init__(self, name, cert, key, host):
+            self.name = name
+            self.cert = cert
+            self.key = key
+            self.host = host
+            self.is_on = True
+            self.current_app = "com.netflix.ninja"
+            self.device_info = {"model": "TCL 55C845"}
+            self.volume_info = {"level": 12, "max": 100, "muted": False}
+            self.sent_keys = []
+            self.launched_apps = []
+            self.disconnected = False
+
+        async def async_generate_cert_if_missing(self):
+            return None
+
+        async def async_start_pairing(self):
+            return None
+
+        async def async_finish_pairing(self, code):
+            if code != "A1B2C3":
+                raise _FakeInvalidAuth("bad code")
+
+        async def async_connect(self):
+            return None
+
+        def disconnect(self):
+            self.disconnected = True
+
+        def add_is_available_updated_callback(self, cb):
+            pass
+
+        def add_is_on_updated_callback(self, cb):
+            pass
+
+        def add_current_app_updated_callback(self, cb):
+            pass
+
+        def add_volume_info_updated_callback(self, cb):
+            pass
+
+        def keep_reconnecting(self, cb):
+            pass
+
+        def send_key_command(self, key):
+            self.sent_keys.append(key)
+
+        def send_launch_app_command(self, pkg):
+            self.launched_apps.append(pkg)
+
+    class _FakeAtvLib:
+        AndroidTVRemote = _FakeRemote
+        CannotConnect = _FakeCannotConnect
+        ConnectionClosed = _FakeConnectionClosed
+        InvalidAuth = _FakeInvalidAuth
+
+    async def _run():
+        cfg = {
+            "host": "192.168.1.100",
+            CONF_TV_PROTOCOL: TV_PROTOCOL_ANDROID,
+            CONF_TV_CERTFILE: "/tmp/cert.pem",
+            CONF_TV_KEYFILE: "/tmp/key.pem",
+        }
+        adapter = TclTvAdapter(_mock_session([]), cfg, "e_tcl")
+        adapter._atv_lib = _FakeAtvLib
+
+        # Pairing flow
+        await adapter.async_start_pairing()
+        persisted = await adapter.async_finish_pairing("A1 B2 C3")
+        assert persisted[CONF_TV_PROTOCOL] == TV_PROTOCOL_ANDROID
+        await adapter.async_close()
+
+        # Fetch state
+        devs = await adapter.async_fetch_appliances()
+        assert len(devs) == 1
+        d = devs[0]
+        assert d.online is True
+        assert d.is_on is True
+        assert d.model == "TCL 55C845"
+        assert d.program_name == "Netflix"
+        assert d.extra["volume_pct"] == 12
+
+        # Commands
+        await adapter.async_execute_command(d.native_id, CMD_SEND_KEY, {"key": "home"})
+        await adapter.async_execute_command(d.native_id, CMD_SELECT_SOURCE, {"source": "YouTube"})
+        await adapter.async_execute_command(d.native_id, CMD_SELECT_SOURCE, {"source": "HDMI 1"})
+        await adapter.async_execute_command(d.native_id, CMD_SET_MUTE, {"muted": True})
+        await adapter.async_execute_command(d.native_id, CMD_POWER_OFF, {})
+        assert adapter._remote.sent_keys == ["HOME", "TV_INPUT_HDMI_1", "VOLUME_MUTE", "POWER"]
+        assert adapter._remote.launched_apps == ["com.google.android.youtube.tv"]
+        await adapter.async_close()
+        assert adapter._remote is None
+
+    asyncio.run(_run())
+

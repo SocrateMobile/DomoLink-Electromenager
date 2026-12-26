@@ -23,12 +23,15 @@ from .const import (
     CONF_HOST,
     CONF_LOCAL_KEY,
     CONF_OTP_CODE,
+    CONF_PAIRING_CODE,
     CONF_PASSWORD,
     CONF_POLL_INTERVAL,
     CONF_REFRESH_TOKEN,
     CONF_REGION,
     CONF_SHOW_SIDEBAR_PANEL,
     CONF_TOKEN,
+    CONF_TV_CERTFILE,
+    CONF_TV_KEYFILE,
     CONF_USE_LOCAL,
     CONF_USERNAME,
     DEFAULT_GROUPING,
@@ -185,6 +188,8 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
         self._discovered: list[Any] = []
         self._reauth_entry: ConfigEntry | None = None
         self._device_flow_draft: dict[str, Any] = {}
+        self._pairing_adapter: Any = None
+        self._pairing_config: dict[str, Any] = {}
 
     def _is_brand_or_host_configured(self, brand: str, host: str) -> bool:
         """Return True if this host or a cloud account for this brand is already configured."""
@@ -345,7 +350,11 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
         brand_meta = BRANDS[self._brand]
         cleaned_input = _clean_user_input(user_input) if user_input is not None else None
 
-        if cleaned_input is not None:
+        if cleaned_input is not None and self._brand == "tcl_tv":
+            result = await self._async_start_tcl(cleaned_input, errors)
+            if result is not None:
+                return result
+        elif cleaned_input is not None:
             config = {CONF_BRAND: self._brand, **cleaned_input}
             from .adapters import create_adapter  # noqa: PLC0415
 
@@ -417,6 +426,83 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
                 "auth_hint": str(brand_meta.get("auth_hint", "")),
                 "register_url": str(brand_meta.get("auth_url", "")),
             },
+        )
+
+    def _close_pairing(self) -> None:
+        """Drop a pending TV pairing connection."""
+        adapter, self._pairing_adapter = self._pairing_adapter, None
+        if adapter is not None:
+            self.hass.async_create_task(adapter.async_close())
+
+    @callback
+    def async_remove(self) -> None:
+        """Release the pairing connection when the dialog is closed or finished."""
+        self._close_pairing()
+
+    async def _async_start_tcl(
+        self, user_input: dict[str, Any], errors: dict[str, str]
+    ) -> FlowResult | None:
+        """Detect the TCL platform: Roku is ready at once, Google TV needs a code."""
+        from .adapters import create_adapter  # noqa: PLC0415
+
+        self._close_pairing()
+        config = {
+            CONF_BRAND: self._brand,
+            **user_input,
+            CONF_HOST: _normalize_host(user_input.get(CONF_HOST)),
+        }
+        pairing_config = {
+            **config,
+            CONF_TV_CERTFILE: self.hass.config.path(".storage", f"{DOMAIN}_tv_cert.pem"),
+            CONF_TV_KEYFILE: self.hass.config.path(".storage", f"{DOMAIN}_tv_key.pem"),
+        }
+        session = async_get_clientsession(self.hass)
+        adapter = create_adapter("tcl_tv", session, pairing_config, "config_flow")
+        try:
+            if await adapter.async_is_roku():
+                return await self._finalize_auth_entry(config)
+            await adapter.async_start_pairing()
+        except AdapterConnectionError as err:
+            _LOGGER.warning("Connection error for tcl_tv: %s", err)
+            await adapter.async_close()
+            errors["base"] = "cannot_connect"
+            return None
+        self._pairing_adapter = adapter
+        self._pairing_config = config
+        return await self.async_step_tv_pairing()
+
+    async def async_step_tv_pairing(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Step 2c: type the pairing code displayed by a Google TV / Android TV."""
+        errors: dict[str, str] = {}
+        adapter = self._pairing_adapter
+        if adapter is None:
+            return await self.async_step_auth()
+
+        if user_input is not None:
+            try:
+                updated = await adapter.async_finish_pairing(
+                    str(user_input.get(CONF_PAIRING_CODE) or "")
+                )
+            except AdapterAuthError:
+                errors["base"] = "invalid_pairing_code"
+            except AdapterConnectionError as err:
+                _LOGGER.warning("TV pairing interrupted: %s", err)
+                errors["base"] = "pairing_restarted"
+                try:
+                    await adapter.async_start_pairing()
+                except AdapterConnectionError as retry_err:
+                    _LOGGER.warning("TV pairing could not restart: %s", retry_err)
+                    errors["base"] = "cannot_connect"
+            else:
+                return await self._finalize_auth_entry({**self._pairing_config, **updated})
+
+        return self.async_show_form(
+            step_id="tv_pairing",
+            data_schema=vol.Schema({vol.Required(CONF_PAIRING_CODE): str}),
+            errors=errors,
+            description_placeholders={"host": str(self._pairing_config.get(CONF_HOST) or "")},
         )
 
     async def _finalize_auth_entry(self, config: dict[str, Any]) -> FlowResult:

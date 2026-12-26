@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "domolink_electromenager"
 NAME = "DomoLink Électroménager"
-VERSION = "1.7.6"
+VERSION = "1.7.7"
 
 PANEL_URL_PATH = "domolink-electromenager"
 PANEL_TITLE = "Électroménager"
@@ -15,6 +15,11 @@ CONF_REGION = "region"
 CONF_USERNAME = "username"
 CONF_PASSWORD = "password"
 CONF_TOKEN = "token"
+CONF_TV_PROTOCOL = "tv_protocol"
+CONF_TV_CERTFILE = "tv_certfile"
+CONF_TV_KEYFILE = "tv_keyfile"
+CONF_PAIRING_CODE = "pairing_code"
+TV_PROTOCOL_ANDROID = "androidtv"
 CONF_REFRESH_TOKEN = "refresh_token"
 CONF_CLIENT_ID = "client_id"
 CONF_CLIENT_SECRET = "client_secret"
@@ -490,14 +495,14 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth_hint": "Saisissez uniquement l'adresse IP locale de votre TV Hisense VIDAA.",
     },
     "tcl_tv": {
-        "name": "TCL Smart TV (MagiConnect / Roku / Android TV)",
+        "name": "TCL Smart TV (Google TV / Android TV / Roku)",
         "short": "TCL TV",
         "color": "#dc2626",
         "auth": "local_only",
         "supports_local": True,
         "group": "multimedia",
         "auth_url": "https://www.tcl.com",
-        "auth_hint": "Saisissez uniquement l'adresse IP locale de votre TV TCL (protocole local ECP / T-Cast).",
+        "auth_hint": "Allumez la TV, puis saisissez son adresse IP locale. Sur les modèles Google TV / Android TV, un code à 6 caractères s'affichera ensuite à l'écran.",
     },
     "heos": {
         "name": "HEOS Multiroom (Denon / Marantz / Polk)",

@@ -9,6 +9,7 @@ import asyncio
 import base64
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote
 
@@ -38,6 +39,10 @@ from ..const import (
     CONF_HOST,
     CONF_PORT,
     CONF_TOKEN,
+    CONF_TV_CERTFILE,
+    CONF_TV_KEYFILE,
+    CONF_TV_PROTOCOL,
+    TV_PROTOCOL_ANDROID,
 )
 from ..models import ApplianceCategory, ApplianceDevice
 from .base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
@@ -846,15 +851,320 @@ class HisenseTvAdapter(BaseApplianceAdapter):
 
 
 # ===========================================================================
-# 9. TCL Smart TV (TCL_MagiConnect.xapk: ECP port 8060)
+# 9. TCL Smart TV (Roku ECP port 8060, ou Android TV Remote v2 ports 6466/6467)
 # ===========================================================================
 
 
+_ATV_CLIENT_NAME = "DomoLink"
+_ATV_TIMEOUT = 8.0
+
+_ATV_KEYS: dict[str, str] = {
+    "up": "DPAD_UP",
+    "down": "DPAD_DOWN",
+    "left": "DPAD_LEFT",
+    "right": "DPAD_RIGHT",
+    "select": "DPAD_CENTER",
+    "back": "BACK",
+    "home": "HOME",
+    "menu": "MENU",
+    "info": "INFO",
+    "ch_up": "CHANNEL_UP",
+    "ch_down": "CHANNEL_DOWN",
+}
+
+_ATV_COMMAND_KEYS: dict[str, str] = {
+    CMD_START: "MEDIA_PLAY",
+    CMD_PAUSE: "MEDIA_PAUSE",
+    CMD_STOP: "MEDIA_STOP",
+    CMD_NEXT_TRACK: "MEDIA_NEXT",
+    CMD_PREVIOUS_TRACK: "MEDIA_PREVIOUS",
+    CMD_VOLUME_UP: "VOLUME_UP",
+    CMD_VOLUME_DOWN: "VOLUME_DOWN",
+}
+
+# Source name -> remote key
+_ATV_SOURCE_KEYS: dict[str, str] = {
+    "Home": "HOME",
+    "HDMI 1": "TV_INPUT_HDMI_1",
+    "HDMI 2": "TV_INPUT_HDMI_2",
+    "HDMI 3": "TV_INPUT_HDMI_3",
+}
+
+# Source name -> Android package
+_ATV_APPS: dict[str, str] = {
+    "TV": "com.tcl.tv",
+    "YouTube": "com.google.android.youtube.tv",
+    "Netflix": "com.netflix.ninja",
+    "Prime Video": "com.amazon.amazonvideo.livingroom",
+    "Disney+": "com.disney.disneyplus",
+}
+
+
+def _load_atv_library() -> Any:
+    """Import the Android TV Remote library lazily (not needed for Roku models)."""
+    import androidtvremote2  # noqa: PLC0415
+
+    return androidtvremote2
+
+
 class TclTvAdapter(RokuAdapter):
-    """Local ECP adapter for TCL Smart TVs (MagiConnect / Roku OS)."""
+    """Local adapter for TCL Smart TVs.
+
+    Roku models use ECP (port 8060). Google TV / Android TV models use the
+    Android TV Remote v2 protocol (ports 6466 / 6467) and require a pairing code.
+    """
 
     brand_key = "tcl_tv"
     display_name = "TCL TV"
+
+    def __init__(self, session: aiohttp.ClientSession, config: dict[str, Any], entry_id: str) -> None:
+        super().__init__(session, config, entry_id)
+        self._is_android = config.get(CONF_TV_PROTOCOL) == TV_PROTOCOL_ANDROID
+        self._atv_lib: Any = None
+        self._remote: Any = None
+        self._connected = False
+        self._need_pairing = False
+        self._connect_lock = asyncio.Lock()
+        self._on_update: Callable[[ApplianceDevice], None] | None = None
+        self._model = ""
+
+    # -- Pairing (config flow) ------------------------------------------------
+
+    async def async_is_roku(self) -> bool:
+        """Return True when the TV answers the Roku ECP protocol."""
+        try:
+            await asyncio.wait_for(self._req("GET", "/query/device-info"), timeout=4.0)
+        except (AdapterConnectionError, asyncio.TimeoutError):
+            return False
+        return True
+
+    async def _create_remote(self) -> Any:
+        if not self._host:
+            raise AdapterConnectionError("Adresse IP locale requise pour la TV TCL")
+        if self._atv_lib is None:
+            try:
+                self._atv_lib = await asyncio.get_running_loop().run_in_executor(None, _load_atv_library)
+            except ImportError as err:
+                raise AdapterConnectionError(f"androidtvremote2 library missing: {err}") from err
+        return self._atv_lib.AndroidTVRemote(
+            _ATV_CLIENT_NAME,
+            str(self.config.get(CONF_TV_CERTFILE) or ""),
+            str(self.config.get(CONF_TV_KEYFILE) or ""),
+            self._host,
+        )
+
+    async def async_start_pairing(self) -> None:
+        """Ask the TV to display a pairing code."""
+        if self._remote is None:
+            self._remote = await self._create_remote()
+        lib = self._atv_lib
+        try:
+            await self._remote.async_generate_cert_if_missing()
+            await asyncio.wait_for(self._remote.async_start_pairing(), timeout=_ATV_TIMEOUT)
+        except (lib.CannotConnect, lib.ConnectionClosed, asyncio.TimeoutError, OSError) as err:
+            raise AdapterConnectionError(f"Android TV pairing error ({self._host}:6467): {err!r}") from err
+
+    async def async_finish_pairing(self, code: str) -> dict[str, Any]:
+        """Validate the code shown on the TV and return the fields to persist.
+
+        AdapterAuthError: wrong code, the same code can be typed again.
+        AdapterConnectionError: pairing was closed by the TV, it must be restarted.
+        """
+        if self._remote is None:
+            raise AdapterConnectionError("Pairing was not started")
+        lib = self._atv_lib
+        try:
+            await asyncio.wait_for(
+                self._remote.async_finish_pairing("".join(code.split())), timeout=_ATV_TIMEOUT
+            )
+        except lib.InvalidAuth as err:
+            raise AdapterAuthError("Code d'appairage incorrect") from err
+        except (lib.ConnectionClosed, asyncio.TimeoutError, OSError) as err:
+            raise AdapterConnectionError(f"Android TV pairing closed: {err!r}") from err
+        return {
+            CONF_TV_PROTOCOL: TV_PROTOCOL_ANDROID,
+            CONF_TV_CERTFILE: self.config.get(CONF_TV_CERTFILE),
+            CONF_TV_KEYFILE: self.config.get(CONF_TV_KEYFILE),
+        }
+
+    # -- Android TV connection ------------------------------------------------
+
+    async def _ensure_connected(self) -> None:
+        """Open the persistent connection once; the library then reconnects by itself."""
+        async with self._connect_lock:
+            if self._need_pairing:
+                raise AdapterAuthError("La TV TCL demande un nouvel appairage")
+            if self._remote is not None:
+                return
+            remote = await self._create_remote()
+            lib = self._atv_lib
+            try:
+                await asyncio.wait_for(remote.async_connect(), timeout=_ATV_TIMEOUT)
+            except lib.InvalidAuth as err:
+                remote.disconnect()
+                raise AdapterAuthError("La TV TCL demande un nouvel appairage") from err
+            except (lib.CannotConnect, lib.ConnectionClosed, asyncio.TimeoutError, OSError) as err:
+                remote.disconnect()
+                raise AdapterConnectionError(f"TCL TV unreachable ({self._host}:6466): {err!r}") from err
+            self._remote = remote
+            self._connected = True
+            remote.add_is_available_updated_callback(self._handle_available)
+            remote.add_is_on_updated_callback(self._handle_change)
+            remote.add_current_app_updated_callback(self._handle_change)
+            remote.add_volume_info_updated_callback(self._handle_change)
+            remote.keep_reconnecting(self._handle_invalid_auth)
+
+    def _handle_invalid_auth(self) -> None:
+        self._need_pairing = True
+
+    def _handle_available(self, available: bool) -> None:
+        self._connected = available
+        self._handle_change(None)
+
+    def _handle_change(self, _value: Any) -> None:
+        if self._on_update is not None and self._remote is not None:
+            self._on_update(self._build_atv_device())
+
+    def _volume(self) -> tuple[int, int, bool] | None:
+        """Return (level, max, muted), or None while the TV has not reported it."""
+        info = self._remote.volume_info if self._remote is not None else None
+        if not info or not info.get("max"):
+            return None
+        return int(info["level"]), int(info["max"]), bool(info["muted"])
+
+    def _build_atv_device(self) -> ApplianceDevice:
+        remote = self._remote if self._connected else None
+        is_on = bool(remote is not None and remote.is_on)
+        if remote is not None and remote.device_info:
+            self._model = str(remote.device_info.get("model") or self._model)
+        package = str((remote.current_app if remote is not None else "") or "")
+        app_name = next((name for name, pkg in _ATV_APPS.items() if pkg == package), package)
+        sources = [*_ATV_SOURCE_KEYS, *_ATV_APPS]
+        extra: dict[str, Any] = {
+            "source": app_name if is_on else "",
+            "source_list": sources,
+            "remote_keys": list(_ATV_KEYS),
+        }
+        volume = self._volume() if remote is not None else None
+        if volume is not None:
+            level, vol_max, muted = volume
+            extra["volume_level"] = round(level / vol_max, 2)
+            extra["volume_pct"] = round(level * 100 / vol_max)
+            extra["is_volume_muted"] = muted
+        return ApplianceDevice(
+            uid=self.make_uid(self._host),
+            entry_id=self.entry_id,
+            native_id=self._host,
+            brand=self.brand_key,
+            brand_display=self.display_name,
+            adapter=self.__class__.__name__,
+            model=self._model or "TCL Google TV",
+            name=f"TV TCL ({self._host})",
+            category=ApplianceCategory.TV,
+            connection_mode="local",
+            online=remote is not None,
+            state="running" if is_on else "idle",
+            program_name=app_name if is_on else "",
+            supports_power=True,
+            supports_start_pause=True,
+            supports_stop=True,
+            is_on=is_on,
+            supported_programs=sources,
+            extra=extra,
+        )
+
+    # -- BaseApplianceAdapter interface ---------------------------------------
+
+    async def async_authenticate(self) -> dict[str, Any] | None:
+        if not self._is_android:
+            return await super().async_authenticate()
+        try:
+            await self._ensure_connected()
+        except AdapterConnectionError:
+            # Already paired: a TV that is off must not prevent Home Assistant from loading it.
+            pass
+        return None
+
+    async def async_fetch_appliances(self) -> list[ApplianceDevice]:
+        if not self._is_android:
+            return await super().async_fetch_appliances()
+        try:
+            await self._ensure_connected()
+        except AdapterConnectionError:
+            # A TV in deep standby leaves the network: report it as offline, not as an error.
+            self._connected = False
+        return [self._build_atv_device()]
+
+    async def async_start_push_listener(self, on_update: Callable[[ApplianceDevice], None]) -> None:
+        if self._is_android:
+            self._on_update = on_update
+
+    async def async_close(self) -> None:
+        self._on_update = None
+        self._connected = False
+        if self._remote is not None:
+            self._remote.disconnect()
+            self._remote = None
+
+    async def _set_atv_volume(self, target_pct: int) -> None:
+        """Reach a volume with VOLUME_UP/DOWN presses, checking the TV after each one."""
+        volume = self._volume()
+        if volume is None:
+            raise ValueError("TCL TV did not report its volume")
+        start, vol_max, _muted = volume
+        target = round(max(0, min(100, target_pct)) * vol_max / 100)
+        going_up = target > start
+        for _ in range(abs(target - start)):
+            before = (self._volume() or volume)[0]
+            if (before >= target) if going_up else (before <= target):
+                break
+            self._remote.send_key_command("VOLUME_UP" if going_up else "VOLUME_DOWN")
+            for _wait in range(10):
+                await asyncio.sleep(0.05)
+                if (self._volume() or volume)[0] != before:
+                    break
+            else:
+                break  # the TV does not follow: never send presses blindly
+
+    async def async_execute_command(
+        self, appliance_id: str, command: str, params: dict[str, Any] | None = None
+    ) -> None:
+        if not self._is_android:
+            await super().async_execute_command(appliance_id, command, params)
+            return
+        params = params or {}
+        await self._ensure_connected()
+        remote = self._remote
+        if not self._connected:
+            raise AdapterConnectionError("La TV TCL est injoignable (veille profonde ?)")
+        try:
+            if command in (CMD_POWER_ON, CMD_POWER_OFF):
+                # POWER is a toggle: only press it when the state has to change.
+                if bool(remote.is_on) != (command == CMD_POWER_ON):
+                    remote.send_key_command("POWER")
+            elif command in _ATV_COMMAND_KEYS:
+                remote.send_key_command(_ATV_COMMAND_KEYS[command])
+            elif command == CMD_SET_VOLUME:
+                await self._set_atv_volume(_pct(params))
+            elif command == CMD_SET_MUTE:
+                volume = self._volume()
+                if volume is None or volume[2] != _bool_opt(params.get("muted", True)):
+                    remote.send_key_command("VOLUME_MUTE")
+            elif command in (CMD_SELECT_SOURCE, CMD_SET_PROGRAM):
+                source = str(params.get("source") or params.get("program") or "Home")
+                if source in _ATV_SOURCE_KEYS:
+                    remote.send_key_command(_ATV_SOURCE_KEYS[source])
+                else:
+                    remote.send_launch_app_command(_ATV_APPS.get(source, source))
+            elif command == CMD_SEND_KEY:
+                key = str(params.get("key", "")).lower()
+                if key not in _ATV_KEYS:
+                    raise ValueError(f"Unsupported TCL key: {key}")
+                remote.send_key_command(_ATV_KEYS[key])
+            else:
+                raise ValueError(f"Unsupported TCL command: {command}")
+        except self._atv_lib.ConnectionClosed as err:
+            raise AdapterConnectionError(f"TCL TV connection lost: {err}") from err
 
 
 # ===========================================================================

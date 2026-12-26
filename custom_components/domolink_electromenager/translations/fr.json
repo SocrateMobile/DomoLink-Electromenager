@@ -37,13 +37,22 @@
       "device_auth": {
         "title": "Autorisation Home Connect (OAuth2)",
         "description": "1. Ouvrez ce lien dans votre navigateur : {verification_uri}\n2. Saisissez le code : **{user_code}** et connectez-vous à votre compte Home Connect.\n3. Cliquez ensuite sur **Valider** ci-dessous."
+      },
+      "tv_pairing": {
+        "title": "Appairage de la TV",
+        "description": "Un code à 6 caractères (chiffres et lettres de A à F) est affiché sur la TV ({host}). Saisissez-le ci-dessous.",
+        "data": {
+          "pairing_code": "Code affiché sur la TV"
+        }
       }
     },
     "error": {
       "invalid_auth": "Authentification refusée. Vérifiez vos identifiants ou jetons.",
       "cannot_connect": "Impossible de joindre le service ou l'appareil.",
       "no_devices_found": "Aucun appareil compatible détecté en local. Sélectionnez la marque manuellement ci-dessous.",
-      "unknown": "Erreur inattendue lors de la connexion."
+      "unknown": "Erreur inattendue lors de la connexion.",
+      "invalid_pairing_code": "Code incorrect. Vérifiez le code affiché sur la TV et recommencez.",
+      "pairing_restarted": "L'appairage a été interrompu. Saisissez le nouveau code affiché sur la TV."
     },
     "abort": {
       "already_configured": "Ce compte ou cet appareil est déjà configuré.",
