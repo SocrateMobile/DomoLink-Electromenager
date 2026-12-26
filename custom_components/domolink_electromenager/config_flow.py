@@ -70,31 +70,54 @@ def _clean_user_input(user_input: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def _secret_selector(is_password: bool = False) -> Any:
+    """Return HA TextSelector(PASSWORD) when available, else fallback to str for light unit tests."""
+    try:
+        from homeassistant.helpers.selector import (  # noqa: PLC0415
+            TextSelector,
+            TextSelectorConfig,
+            TextSelectorType,
+        )
+
+        if is_password:
+            return TextSelector(
+                TextSelectorConfig(
+                    type=TextSelectorType.PASSWORD,
+                    autocomplete="current-password",
+                )
+            )
+        return TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+    except Exception:
+        return str
+
+
 def _build_auth_schema(brand: str, defaults: dict[str, Any] | None = None) -> vol.Schema:
     """Build step 2 authentication schema based on brand metadata."""
     meta = BRANDS[brand]
     auth_type = str(meta["auth"])
     supports_local = bool(meta.get("supports_local", False))
     d = defaults or {}
+    pwd_sel = _secret_selector(is_password=True)
+    key_sel = _secret_selector(is_password=False)
 
     fields: dict[Any, Any] = {}
 
     if auth_type == "oauth_token":
-        fields[vol.Optional(CONF_TOKEN, default=d.get(CONF_TOKEN, ""))] = str
-        fields[vol.Optional(CONF_REFRESH_TOKEN, default=d.get(CONF_REFRESH_TOKEN, ""))] = str
+        fields[vol.Optional(CONF_TOKEN, default=d.get(CONF_TOKEN, ""))] = key_sel
+        fields[vol.Optional(CONF_REFRESH_TOKEN, default=d.get(CONF_REFRESH_TOKEN, ""))] = key_sel
         fields[vol.Optional(CONF_CLIENT_ID, default=d.get(CONF_CLIENT_ID, ""))] = str
-        fields[vol.Optional(CONF_CLIENT_SECRET, default=d.get(CONF_CLIENT_SECRET, ""))] = str
+        fields[vol.Optional(CONF_CLIENT_SECRET, default=d.get(CONF_CLIENT_SECRET, ""))] = key_sel
         fields[vol.Optional(CONF_REGION, default=d.get(CONF_REGION, DEFAULT_REGION))] = str
         if supports_local:
             fields[vol.Optional(CONF_USE_LOCAL, default=d.get(CONF_USE_LOCAL, False))] = bool
             fields[vol.Optional(CONF_HOST, default=d.get(CONF_HOST, ""))] = str
     elif auth_type == "oauth_credentials":
         fields[vol.Optional(CONF_CLIENT_ID, default=d.get(CONF_CLIENT_ID, ""))] = str
-        fields[vol.Optional(CONF_CLIENT_SECRET, default=d.get(CONF_CLIENT_SECRET, ""))] = str
+        fields[vol.Optional(CONF_CLIENT_SECRET, default=d.get(CONF_CLIENT_SECRET, ""))] = key_sel
         fields[vol.Optional(CONF_USERNAME, default=d.get(CONF_USERNAME, ""))] = str
-        fields[vol.Optional(CONF_PASSWORD, default=d.get(CONF_PASSWORD, ""))] = str
-        fields[vol.Optional(CONF_TOKEN, default=d.get(CONF_TOKEN, ""))] = str
-        fields[vol.Optional(CONF_REFRESH_TOKEN, default=d.get(CONF_REFRESH_TOKEN, ""))] = str
+        fields[vol.Optional(CONF_PASSWORD, default=d.get(CONF_PASSWORD, ""))] = pwd_sel
+        fields[vol.Optional(CONF_TOKEN, default=d.get(CONF_TOKEN, ""))] = key_sel
+        fields[vol.Optional(CONF_REFRESH_TOKEN, default=d.get(CONF_REFRESH_TOKEN, ""))] = key_sel
         fields[vol.Optional(CONF_REGION, default=d.get(CONF_REGION, DEFAULT_REGION))] = str
         if supports_local:
             fields[vol.Optional(CONF_USE_LOCAL, default=d.get(CONF_USE_LOCAL, False))] = bool
@@ -103,19 +126,19 @@ def _build_auth_schema(brand: str, defaults: dict[str, Any] | None = None) -> vo
         fields[vol.Required(CONF_HOST, default=d.get(CONF_HOST, ""))] = str
     elif auth_type == "local_or_token":
         fields[vol.Optional(CONF_HOST, default=d.get(CONF_HOST, ""))] = str
-        fields[vol.Optional(CONF_API_KEY, default=d.get(CONF_API_KEY, ""))] = str
-        fields[vol.Optional(CONF_TOKEN, default=d.get(CONF_TOKEN, ""))] = str
+        fields[vol.Optional(CONF_API_KEY, default=d.get(CONF_API_KEY, ""))] = key_sel
+        fields[vol.Optional(CONF_TOKEN, default=d.get(CONF_TOKEN, ""))] = key_sel
         fields[vol.Optional(CONF_USE_LOCAL, default=d.get(CONF_USE_LOCAL, True))] = bool
     elif auth_type == "local_or_credentials":
         fields[vol.Optional(CONF_USERNAME, default=d.get(CONF_USERNAME, ""))] = str
-        fields[vol.Optional(CONF_PASSWORD, default=d.get(CONF_PASSWORD, ""))] = str
+        fields[vol.Optional(CONF_PASSWORD, default=d.get(CONF_PASSWORD, ""))] = pwd_sel
         fields[vol.Optional(CONF_HOST, default=d.get(CONF_HOST, ""))] = str
-        fields[vol.Optional(CONF_LOCAL_KEY, default=d.get(CONF_LOCAL_KEY, ""))] = str
+        fields[vol.Optional(CONF_LOCAL_KEY, default=d.get(CONF_LOCAL_KEY, ""))] = key_sel
         fields[vol.Optional(CONF_USE_LOCAL, default=d.get(CONF_USE_LOCAL, True))] = bool
         fields[vol.Optional(CONF_REGION, default=d.get(CONF_REGION, DEFAULT_REGION))] = str
     else:  # "credentials"
         fields[vol.Required(CONF_USERNAME, default=d.get(CONF_USERNAME, ""))] = str
-        fields[vol.Required(CONF_PASSWORD, default=d.get(CONF_PASSWORD, ""))] = str
+        fields[vol.Required(CONF_PASSWORD, default=d.get(CONF_PASSWORD, ""))] = pwd_sel
         fields[vol.Optional(CONF_REGION, default=d.get(CONF_REGION, DEFAULT_REGION))] = str
         fields[vol.Optional(CONF_OTP_CODE, default=d.get(CONF_OTP_CODE, ""))] = str
         if supports_local:
@@ -401,6 +424,10 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
         assert self._brand is not None
         brand_meta = BRANDS[self._brand]
         if self._reauth_entry is not None:
+            if hasattr(self, "async_update_reload_and_abort"):
+                return self.async_update_reload_and_abort(
+                    self._reauth_entry, data=config
+                )
             self.hass.config_entries.async_update_entry(self._reauth_entry, data=config)
             await self.hass.config_entries.async_reload(self._reauth_entry.entry_id)
             return self.async_abort(reason="reauth_successful")
@@ -462,9 +489,15 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
         self, entry_data: dict[str, Any]
     ) -> FlowResult:
         """Handle re-authentication when credentials or OAuth tokens expire."""
-        entry_id = self.context.get("entry_id")
-        if entry_id:
-            self._reauth_entry = self.hass.config_entries.async_get_entry(entry_id)
+        if hasattr(self, "_get_reauth_entry"):
+            try:
+                self._reauth_entry = self._get_reauth_entry()
+            except Exception:
+                self._reauth_entry = None
+        if self._reauth_entry is None:
+            entry_id = self.context.get("entry_id")
+            if entry_id:
+                self._reauth_entry = self.hass.config_entries.async_get_entry(entry_id)
         self._brand = str(entry_data.get(CONF_BRAND) or "")
         self._prefill = {
             k: v

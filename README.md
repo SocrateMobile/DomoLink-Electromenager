@@ -56,9 +56,8 @@
 ## ⚙️ Installation (HACS / Marketplace / Manuel)
 
 ### Via HACS (recommandé)
-1. Ouvrez **HACS** → **Intégrations** → menu `⋮` → **Dépôts personnalisés**.
-2. Ajoutez l'URL de ce dépôt avec la catégorie **Intégration**.
-3. Recherchez **DomoLink Électroménager**, cliquez sur **Télécharger**, puis redémarrez Home Assistant.
+1. Ouvrez **HACS** → **Intégrations**, recherchez **DomoLink Électroménager**, cliquez sur **Télécharger**, puis redémarrez Home Assistant.
+2. *(Si le dépôt n'apparaît pas encore dans l'index par défaut)* : ouvrez **HACS** → menu `⋮` → **Dépôts personnalisés**, ajoutez `https://github.com/SocrateMobile/DomoLink-Electromenager` avec la catégorie **Intégration**, puis téléchargez-le.
 
 ### Installation manuelle
 1. Copiez le dossier `custom_components/domolink_electromenager` dans le répertoire `config/custom_components/` de votre instance Home Assistant.
