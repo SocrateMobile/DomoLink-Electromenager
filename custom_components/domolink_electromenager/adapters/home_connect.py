@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta
 import json
 import time
 from typing import Any, Callable, Coroutine
@@ -189,8 +190,14 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                         pass
                     self._rate_limited_until = time.monotonic() + retry_after
                     self._RATE_LIMIT_UNTIL[self.entry_id] = self._rate_limited_until
+                    resume_at = (datetime.now() + timedelta(seconds=retry_after)).strftime("%H:%M:%S")
+                    _LOGGER.warning(
+                        "Home Connect REST rate limit (HTTP 429): pause %ds (reprise prévue vers %s)",
+                        retry_after,
+                        resume_at,
+                    )
                     raise AdapterConnectionError(
-                        f"Home Connect rate limit (HTTP 429), retry after {retry_after}s"
+                        f"Home Connect rate limit (HTTP 429), retry after {retry_after}s (reprise vers {resume_at})"
                     )
                 if allow_404 and resp.status == 404:
                     return {}
@@ -473,6 +480,12 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                         pass
                     self._rate_limited_until = time.monotonic() + retry_after
                     self._RATE_LIMIT_UNTIL[self.entry_id] = self._rate_limited_until
+                    resume_at = (datetime.now() + timedelta(seconds=retry_after)).strftime("%H:%M:%S")
+                    _LOGGER.warning(
+                        "Home Connect SSE rate limit (HTTP 429): pause %ds (reprise prévue vers %s)",
+                        retry_after,
+                        resume_at,
+                    )
                     return
                 if resp.status == 401:
                     try:

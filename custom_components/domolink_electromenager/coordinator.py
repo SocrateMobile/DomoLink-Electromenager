@@ -90,6 +90,8 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
             )
         self._prev_states: dict[str, str] = {}
         self._prev_alerts: dict[str, set[str]] = {}
+        self._started_empty: bool = False
+        self._first_poll_done: bool = False
 
     @property
     def show_sidebar_panel(self) -> bool:
@@ -137,6 +139,21 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
             raise UpdateFailed(f"Communication error with {self.brand}: {err}") from err
 
         result = {dev.uid: dev for dev in devices}
+        if not self._first_poll_done:
+            self._first_poll_done = True
+            self._started_empty = len(result) == 0
+        elif self._started_empty and result:
+            # Hub started empty (e.g. during a 429 cooldown) and devices are now back:
+            # reload entry once so all HA platform entities (sensor, switch, button, etc.) are registered.
+            self._started_empty = False
+            if hasattr(self.hass, "async_create_task") and hasattr(self.hass, "config_entries"):
+                _LOGGER.info(
+                    "Devices became available for %s after empty startup; reloading entry to register entities.",
+                    self.brand,
+                )
+                self.hass.async_create_task(
+                    self.hass.config_entries.async_reload(self.entry.entry_id)
+                )
         self._adjust_adaptive_poll_interval(result)
         await self._async_run_cold_monitoring(result)
         await self._async_process_notifications(result)
