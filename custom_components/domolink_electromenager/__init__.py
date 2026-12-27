@@ -5,6 +5,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 import voluptuous as vol
 
 from homeassistant.components import frontend, websocket_api
@@ -450,7 +451,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         updated_tokens = await coordinator.adapter.async_authenticate()
     except AdapterAuthError as err:
         raise ConfigEntryAuthFailed(str(err)) from err
-    except AdapterConnectionError as err:
+    except (AdapterConnectionError, aiohttp.ClientError, TimeoutError, OSError) as err:
         if "429" in str(err) or "rate limit" in str(err).lower():
             _LOGGER.warning(
                 "Rate limit during initial authenticate for %s (%s); loading entry in cooldown mode.",
