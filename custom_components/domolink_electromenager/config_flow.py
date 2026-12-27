@@ -619,13 +619,21 @@ class DomoLinkElectroOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Manage polling interval, sidebar visibility, and default grouping."""
-        if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
-
         options = self._entry.options
         data = self._entry.data
-        poll_default = options.get(
-            CONF_POLL_INTERVAL, data.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)
+        brand = str(data.get(CONF_BRAND) or "")
+        min_poll = 600 if brand == "home_connect" else 10
+        brand_default_poll = 900 if brand == "home_connect" else DEFAULT_POLL_INTERVAL
+
+        if user_input is not None:
+            saved = dict(user_input)
+            if brand == "home_connect":
+                saved[CONF_POLL_INTERVAL] = max(600, int(saved.get(CONF_POLL_INTERVAL, 900)))
+            return self.async_create_entry(title="", data=saved)
+
+        poll_default = max(
+            min_poll,
+            int(options.get(CONF_POLL_INTERVAL, data.get(CONF_POLL_INTERVAL, brand_default_poll))),
         )
         sidebar_default = options.get(
             CONF_SHOW_SIDEBAR_PANEL,
@@ -641,7 +649,7 @@ class DomoLinkElectroOptionsFlow(OptionsFlow):
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_POLL_INTERVAL, default=int(poll_default)): vol.All(
-                        vol.Coerce(int), vol.Range(min=10, max=3600)
+                        vol.Coerce(int), vol.Range(min=min_poll, max=3600)
                     ),
                     vol.Required(
                         CONF_SHOW_SIDEBAR_PANEL, default=bool(sidebar_default)

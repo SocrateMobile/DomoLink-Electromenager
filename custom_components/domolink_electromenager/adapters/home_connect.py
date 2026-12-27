@@ -300,63 +300,72 @@ class HomeConnectAdapter(BaseApplianceAdapter):
 
         raw_appliances = data.get("data", {}).get("homeappliances", [])
         devices: list[ApplianceDevice] = []
-        for raw in raw_appliances:
-            ha_id = str(raw.get("haId", ""))
-            if not ha_id:
-                continue
-            connected = bool(raw.get("connected", True))
-            if not connected:
-                devices.append(self.normalize_appliance(raw))
-                continue
+        try:
+            for raw in raw_appliances:
+                ha_id = str(raw.get("haId", ""))
+                if not ha_id:
+                    continue
+                connected = bool(raw.get("connected", True))
+                if not connected:
+                    devices.append(self.normalize_appliance(raw))
+                    continue
 
-            status_resp = await self._request(
-                "GET", f"/homeappliances/{ha_id}/status", allow_404=True
-            )
-            prog_resp = await self._request(
-                "GET", f"/homeappliances/{ha_id}/programs/active", allow_404=True
-            )
-            # Only fetch selected program when no active program is running (cached to save daily quota)
-            selected_resp: dict[str, Any] = {}
-            if not prog_resp.get("data"):
-                cached_sel = self._selected_cache.get(ha_id)
-                if cached_sel and (now - cached_sel[0]) < _STATIC_CACHE_TTL:
-                    selected_resp = cached_sel[1]
+                status_resp = await self._request(
+                    "GET", f"/homeappliances/{ha_id}/status", allow_404=True
+                )
+                prog_resp = await self._request(
+                    "GET", f"/homeappliances/{ha_id}/programs/active", allow_404=True
+                )
+                # Only fetch selected program when no active program is running (cached to save daily quota)
+                selected_resp: dict[str, Any] = {}
+                if not prog_resp.get("data"):
+                    cached_sel = self._selected_cache.get(ha_id)
+                    if cached_sel and (now - cached_sel[0]) < _STATIC_CACHE_TTL:
+                        selected_resp = cached_sel[1]
+                    else:
+                        selected_resp = await self._request(
+                            "GET", f"/homeappliances/{ha_id}/programs/selected", allow_404=True
+                        )
+                        self._selected_cache[ha_id] = (now, selected_resp)
+
+                cached_avail = self._avail_cache.get(ha_id)
+                if cached_avail and (now - cached_avail[0]) < _STATIC_CACHE_TTL:
+                    avail_resp = cached_avail[1]
                 else:
-                    selected_resp = await self._request(
-                        "GET", f"/homeappliances/{ha_id}/programs/selected", allow_404=True
+                    avail_resp = await self._request(
+                        "GET", f"/homeappliances/{ha_id}/programs/available", allow_404=True
                     )
-                    self._selected_cache[ha_id] = (now, selected_resp)
+                    self._avail_cache[ha_id] = (now, avail_resp)
 
-            cached_avail = self._avail_cache.get(ha_id)
-            if cached_avail and (now - cached_avail[0]) < _STATIC_CACHE_TTL:
-                avail_resp = cached_avail[1]
-            else:
-                avail_resp = await self._request(
-                    "GET", f"/homeappliances/{ha_id}/programs/available", allow_404=True
-                )
-                self._avail_cache[ha_id] = (now, avail_resp)
+                cached_settings = self._settings_cache.get(ha_id)
+                if cached_settings and (now - cached_settings[0]) < _STATIC_CACHE_TTL:
+                    settings_resp = cached_settings[1]
+                else:
+                    settings_resp = await self._request(
+                        "GET", f"/homeappliances/{ha_id}/settings", allow_404=True
+                    )
+                    self._settings_cache[ha_id] = (now, settings_resp)
 
-            cached_settings = self._settings_cache.get(ha_id)
-            if cached_settings and (now - cached_settings[0]) < _STATIC_CACHE_TTL:
-                settings_resp = cached_settings[1]
-            else:
-                settings_resp = await self._request(
-                    "GET", f"/homeappliances/{ha_id}/settings", allow_404=True
+                avail_data = avail_resp.get("data", {})
+                avail_progs = avail_data.get("programs") if isinstance(avail_data, dict) else None
+                devices.append(
+                    self.normalize_appliance(
+                        raw,
+                        status_items=status_resp.get("data", {}).get("status", []),
+                        active_program=prog_resp.get("data", {}),
+                        settings_items=settings_resp.get("data", {}).get("settings", []),
+                        available_programs=avail_progs if isinstance(avail_progs, list) else None,
+                        selected_program=selected_resp.get("data", {}),
+                    )
                 )
-                self._settings_cache[ha_id] = (now, settings_resp)
-
-            avail_data = avail_resp.get("data", {})
-            avail_progs = avail_data.get("programs") if isinstance(avail_data, dict) else None
-            devices.append(
-                self.normalize_appliance(
-                    raw,
-                    status_items=status_resp.get("data", {}).get("status", []),
-                    active_program=prog_resp.get("data", {}),
-                    settings_items=settings_resp.get("data", {}).get("settings", []),
-                    available_programs=avail_progs if isinstance(avail_progs, list) else None,
-                    selected_program=selected_resp.get("data", {}),
+        except AdapterConnectionError as err:
+            if time.monotonic() < self._rate_limited_until:
+                _LOGGER.warning(
+                    "Home Connect rate limit during appliance details fetch (%s). Returning cached state.",
+                    err,
                 )
-            )
+                return list(self._last_devices) if self._last_devices else devices
+            raise
         self._last_devices = list(devices)
         return devices
 
@@ -400,8 +409,12 @@ class HomeConnectAdapter(BaseApplianceAdapter):
             if changed:
                 callback(dev)
 
-        backoff = 5
+        backoff = 10
         while True:
+            remaining_rl = max(self._rate_limited_until, self._RATE_LIMIT_UNTIL.get(self.entry_id, 0.0)) - time.monotonic()
+            if remaining_rl > 0:
+                await asyncio.sleep(min(remaining_rl, 3600))
+                continue
             try:
                 await self.async_listen_push(_on_event)
             except asyncio.CancelledError:
@@ -409,7 +422,7 @@ class HomeConnectAdapter(BaseApplianceAdapter):
             except Exception:
                 pass
             await asyncio.sleep(backoff)
-            backoff = min(300, backoff * 2)
+            backoff = min(600, backoff * 2)
 
     async def async_listen_push(
         self,
@@ -417,15 +430,31 @@ class HomeConnectAdapter(BaseApplianceAdapter):
     ) -> None:
         """Listen to Home Connect Server-Sent Events (SSE) to minimize REST polling."""
         token = self.config.get(CONF_TOKEN)
-        if not token or self.config.get(CONF_USE_LOCAL):
+        if not token:
             return
         url = f"{self._base_url()}/homeappliances/events"
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": "text/event-stream",
         }
+        sse_timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=None)
         try:
-            async with self.session.get(url, headers=headers) as resp:
+            async with self.session.get(url, headers=headers, timeout=sse_timeout) as resp:
+                if resp.status == 429:
+                    retry_after = 600
+                    try:
+                        retry_after = max(60, int(resp.headers.get("Retry-After", "600")))
+                    except (ValueError, TypeError):
+                        pass
+                    self._rate_limited_until = time.monotonic() + retry_after
+                    self._RATE_LIMIT_UNTIL[self.entry_id] = self._rate_limited_until
+                    return
+                if resp.status == 401:
+                    try:
+                        await self.async_authenticate()
+                    except Exception:
+                        pass
+                    return
                 if resp.status != 200:
                     return
                 event_type = ""
