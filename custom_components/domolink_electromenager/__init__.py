@@ -12,7 +12,15 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryAuthFailed
+try:
+    from homeassistant.exceptions import ConfigEntryNotReady
+except ImportError:  # pragma: no cover - lightweight test stubs
+    class ConfigEntryNotReady(Exception):  # type: ignore[no-redef]
+        """Fallback when running against minimal HA stubs."""
 from homeassistant.helpers import device_registry as dr
+
+from .adapters.base import AdapterAuthError, AdapterConnectionError
 
 from .const import (
     BRANDS,
@@ -417,7 +425,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     registry: ApplianceRegistry = domain_data["registry"]
 
     coordinator = DomoLinkElectroCoordinator(hass, entry)
-    updated_tokens = await coordinator.adapter.async_authenticate()
+    try:
+        updated_tokens = await coordinator.adapter.async_authenticate()
+    except AdapterAuthError as err:
+        raise ConfigEntryAuthFailed(str(err)) from err
+    except AdapterConnectionError as err:
+        if "429" in str(err) or "rate limit" in str(err).lower():
+            _LOGGER.warning(
+                "Rate limit during initial authenticate for %s (%s); loading entry in cooldown mode.",
+                coordinator.brand,
+                err,
+            )
+            updated_tokens = None
+        else:
+            raise ConfigEntryNotReady(str(err)) from err
     if updated_tokens:
         hass.config_entries.async_update_entry(
             entry, data={**entry.data, **updated_tokens}
