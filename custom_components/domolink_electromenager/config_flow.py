@@ -332,9 +332,14 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
         if self._is_brand_or_host_configured(brand, norm_host):
             return self.async_abort(reason="already_configured")
 
-        # Never spam duplicate Zeroconf discoveries for an IP already configured under another brand
+        # Never spam duplicate Zeroconf discoveries for an IP already configured under another brand,
+        # nor for a cloud-account brand that already has a cloud hub (one cloud hub fetches all devices).
+        is_cloud_brand = str(BRANDS[brand].get("auth", "")) != "local_only"
         for existing in self._async_current_entries():
             if _normalize_host(existing.data.get(CONF_HOST)) == norm_host:
+                return self.async_abort(reason="already_configured")
+            existing_is_cloud = not existing.data.get(CONF_USE_LOCAL) or not existing.data.get(CONF_HOST)
+            if is_cloud_brand and existing_is_cloud and existing.data.get(CONF_BRAND) == brand:
                 return self.async_abort(reason="already_configured")
 
         self._brand = brand

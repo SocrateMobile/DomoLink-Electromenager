@@ -1176,3 +1176,50 @@ def test_connectlife_fridge_026_and_offline_state() -> None:
     assert session.calls[-1]["json"]["properties"] == {"refrigerator_temperature": 3}
     asyncio.run(adapter.async_execute_command("FRIDGE-026", CMD_SET_TEMPERATURE, {"temperature": 12}))
     assert session.calls[-1]["json"]["properties"] == {"refrigerator_temperature": 8}
+
+
+def test_home_connect_push_first_and_conditional_pruning() -> None:
+    """Verify Home Connect skips /programs/active when idle and uses 0 REST calls when SSE is alive."""
+    import time
+
+    session = _MockSession(
+        [
+            (
+                "/homeappliances/HC-DW-1/status",
+                _MockResponse(
+                    200,
+                    {
+                        "data": {
+                            "status": [
+                                {"key": "BSH.Common.Status.OperationState", "value": "BSH.Common.EnumType.OperationState.Ready"}
+                            ]
+                        }
+                    },
+                ),
+            ),
+            ("/homeappliances/HC-DW-1/programs/selected", _MockResponse(200, {"data": {"key": "Dishcare.Dishwasher.Program.Eco50"}})),
+            ("/homeappliances/HC-DW-1/programs/available", _MockResponse(200, {"data": {"programs": []}})),
+            ("/homeappliances/HC-DW-1/settings", _MockResponse(200, {"data": {"settings": []}})),
+            (
+                "/homeappliances",
+                _MockResponse(
+                    200,
+                    {"data": {"homeappliances": [{"haId": "HC-DW-1", "type": "Dishwasher", "name": "Bosch LV", "connected": True}]}},
+                ),
+            ),
+        ]
+    )
+    adapter = HomeConnectAdapter(session, {"token": "hc_tok"}, "e_hc_eco")
+    devs = asyncio.run(adapter.async_fetch_appliances())
+    assert len(devs) == 1
+    called_urls = [c["url"] for c in session.calls]
+    assert not any("/programs/active" in u for u in called_urls)
+
+    # Simulate active SSE stream -> next fetch must make 0 REST calls
+    calls_before = len(session.calls)
+    adapter._sse_connected = True
+    adapter._last_sse_activity = time.monotonic()
+    devs2 = asyncio.run(adapter.async_fetch_appliances())
+    assert len(devs2) == 1
+    assert len(session.calls) == calls_before
+

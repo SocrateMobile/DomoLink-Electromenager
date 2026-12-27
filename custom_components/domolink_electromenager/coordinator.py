@@ -71,11 +71,12 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
         )
         if self.brand == "home_connect" and poll_interval < 600:
             poll_interval = brand_default_poll
+        self._base_poll_interval: int = max(10, poll_interval)
         super().__init__(
             hass,
             _LOGGER,
             name=f"{DOMAIN}_{self.brand}_{entry.entry_id}",
-            update_interval=timedelta(seconds=max(10, poll_interval)),
+            update_interval=timedelta(seconds=self._base_poll_interval),
         )
         if adapter is not None:
             self.adapter = adapter
@@ -136,9 +137,36 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
             raise UpdateFailed(f"Communication error with {self.brand}: {err}") from err
 
         result = {dev.uid: dev for dev in devices}
+        self._adjust_adaptive_poll_interval(result)
         await self._async_run_cold_monitoring(result)
         await self._async_process_notifications(result)
         return result
+
+    def _adjust_adaptive_poll_interval(
+        self, devices: dict[str, ApplianceDevice]
+    ) -> None:
+        """Eco adaptive polling (DomoLink-Tado style): slow down cloud polling when all devices are idle."""
+        if not devices:
+            return
+        all_local = all(d.connection_mode == "local" for d in devices.values())
+        if all_local:
+            return
+        active_states = {"running", "cleaning", "preheating", "delayed"}
+        any_active = any(d.state in active_states for d in devices.values())
+        if any_active:
+            target = self._base_poll_interval
+        else:
+            eco_cap = 3600 if self.brand == "home_connect" else 1800
+            target = min(eco_cap, max(self._base_poll_interval, self._base_poll_interval * 3))
+        new_delta = timedelta(seconds=target)
+        if self.update_interval != new_delta:
+            _LOGGER.debug(
+                "Adaptive poll for %s: %ds (active=%s)",
+                self.brand,
+                target,
+                any_active,
+            )
+            self.update_interval = new_delta
 
     async def _async_run_cold_monitoring(
         self, devices: dict[str, ApplianceDevice]
@@ -281,6 +309,12 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
                 )
             else:
                 raise
+        # After a user command, restore responsive polling & bypass push-first cache once
+        base_poll = getattr(self, "_base_poll_interval", None)
+        if base_poll is not None:
+            self.update_interval = timedelta(seconds=base_poll)
+        if hasattr(self.adapter, "_last_full_rest_sync"):
+            self.adapter._last_full_rest_sync = 0.0
         await self.async_request_refresh()
 
     async def async_start_push_listener(self) -> None:

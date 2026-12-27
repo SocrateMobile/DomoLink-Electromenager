@@ -131,6 +131,9 @@ class HomeConnectAdapter(BaseApplianceAdapter):
         self._selected_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._last_devices: list[ApplianceDevice] = []
         self._rate_limited_until: float = self._RATE_LIMIT_UNTIL.get(self.entry_id, 0.0)
+        self._sse_connected: bool = False
+        self._last_sse_activity: float = 0.0
+        self._last_full_rest_sync: float = 0.0
 
     def _base_url(self) -> str:
         if self.config.get(CONF_USE_LOCAL) and self.config.get(CONF_HOST):
@@ -287,6 +290,16 @@ class HomeConnectAdapter(BaseApplianceAdapter):
             self._rate_limited_until = shared_until
             return list(self._last_devices)
 
+        # Push-first optimization: when SSE stream is alive and recently active, skip REST polling
+        # for up to 1 hour (0 REST calls during SSE operation, saving >90% of daily quota).
+        if (
+            self._sse_connected
+            and self._last_devices
+            and (now - self._last_sse_activity) < 300.0
+            and (now - self._last_full_rest_sync) < _STATIC_CACHE_TTL
+        ):
+            return list(self._last_devices)
+
         try:
             data = await self._request("GET", "/homeappliances")
         except AdapterConnectionError as err:
@@ -313,9 +326,20 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                 status_resp = await self._request(
                     "GET", f"/homeappliances/{ha_id}/status", allow_404=True
                 )
-                prog_resp = await self._request(
-                    "GET", f"/homeappliances/{ha_id}/programs/active", allow_404=True
-                )
+                status_items_raw = status_resp.get("data", {}).get("status", [])
+                op_state_val = ""
+                for st_item in status_items_raw:
+                    if isinstance(st_item, dict) and st_item.get("key") == "BSH.Common.Status.OperationState":
+                        op_state_val = str(st_item.get("value") or "").rsplit(".", 1)[-1].lower()
+                        break
+
+                # Conditional pruning: skip /programs/active when appliance is idle/inactive/ready
+                if op_state_val in ("inactive", "ready", "finished"):
+                    prog_resp: dict[str, Any] = {}
+                else:
+                    prog_resp = await self._request(
+                        "GET", f"/homeappliances/{ha_id}/programs/active", allow_404=True
+                    )
                 # Only fetch selected program when no active program is running (cached to save daily quota)
                 selected_resp: dict[str, Any] = {}
                 if not prog_resp.get("data"):
@@ -367,6 +391,7 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                 return list(self._last_devices) if self._last_devices else devices
             raise
         self._last_devices = list(devices)
+        self._last_full_rest_sync = time.monotonic()
         return devices
 
     async def async_start_push_listener(
@@ -457,8 +482,11 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                     return
                 if resp.status != 200:
                     return
+                self._sse_connected = True
+                self._last_sse_activity = time.monotonic()
                 event_type = ""
                 async for raw_line in resp.content:
+                    self._last_sse_activity = time.monotonic()
                     line = raw_line.decode("utf-8", errors="ignore").strip()
                     if line.startswith("event:"):
                         event_type = line[6:].strip().upper()
@@ -476,6 +504,8 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                             continue
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             return
+        finally:
+            self._sse_connected = False
 
     def normalize_appliance(
         self,
