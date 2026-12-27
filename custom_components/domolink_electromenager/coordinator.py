@@ -69,6 +69,8 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
                 entry.data.get(CONF_POLL_INTERVAL, brand_default_poll),
             )
         )
+        if self.brand == "home_connect" and poll_interval < 600:
+            poll_interval = brand_default_poll
         super().__init__(
             hass,
             _LOGGER,

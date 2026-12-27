@@ -120,6 +120,7 @@ class HomeConnectAdapter(BaseApplianceAdapter):
     brand_key = "home_connect"
     display_name = "Home Connect"
     supports_local = True
+    _RATE_LIMIT_UNTIL: dict[str, float] = {}
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -127,8 +128,9 @@ class HomeConnectAdapter(BaseApplianceAdapter):
         self._device_categories: dict[str, ApplianceCategory] = {}
         self._avail_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._settings_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._selected_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._last_devices: list[ApplianceDevice] = []
-        self._rate_limited_until: float = 0.0
+        self._rate_limited_until: float = self._RATE_LIMIT_UNTIL.get(self.entry_id, 0.0)
 
     def _base_url(self) -> str:
         if self.config.get(CONF_USE_LOCAL) and self.config.get(CONF_HOST):
@@ -183,6 +185,7 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                     except (ValueError, TypeError):
                         pass
                     self._rate_limited_until = time.monotonic() + retry_after
+                    self._RATE_LIMIT_UNTIL[self.entry_id] = self._rate_limited_until
                     raise AdapterConnectionError(
                         f"Home Connect rate limit (HTTP 429), retry after {retry_after}s"
                     )
@@ -279,13 +282,19 @@ class HomeConnectAdapter(BaseApplianceAdapter):
 
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
         now = time.monotonic()
-        if now < self._rate_limited_until and self._last_devices:
+        shared_until = max(self._rate_limited_until, self._RATE_LIMIT_UNTIL.get(self.entry_id, 0.0))
+        if now < shared_until:
+            self._rate_limited_until = shared_until
             return list(self._last_devices)
 
         try:
             data = await self._request("GET", "/homeappliances")
-        except AdapterConnectionError:
-            if time.monotonic() < self._rate_limited_until and self._last_devices:
+        except AdapterConnectionError as err:
+            if time.monotonic() < self._rate_limited_until:
+                _LOGGER.warning(
+                    "Home Connect rate limit active (%s). Pausing REST polling until cooldown expires to protect daily quota.",
+                    err,
+                )
                 return list(self._last_devices)
             raise
 
@@ -306,12 +315,17 @@ class HomeConnectAdapter(BaseApplianceAdapter):
             prog_resp = await self._request(
                 "GET", f"/homeappliances/{ha_id}/programs/active", allow_404=True
             )
-            # Only fetch selected program when no active program is running
+            # Only fetch selected program when no active program is running (cached to save daily quota)
             selected_resp: dict[str, Any] = {}
             if not prog_resp.get("data"):
-                selected_resp = await self._request(
-                    "GET", f"/homeappliances/{ha_id}/programs/selected", allow_404=True
-                )
+                cached_sel = self._selected_cache.get(ha_id)
+                if cached_sel and (now - cached_sel[0]) < _STATIC_CACHE_TTL:
+                    selected_resp = cached_sel[1]
+                else:
+                    selected_resp = await self._request(
+                        "GET", f"/homeappliances/{ha_id}/programs/selected", allow_404=True
+                    )
+                    self._selected_cache[ha_id] = (now, selected_resp)
 
             cached_avail = self._avail_cache.get(ha_id)
             if cached_avail and (now - cached_avail[0]) < _STATIC_CACHE_TTL:
@@ -352,7 +366,7 @@ class HomeConnectAdapter(BaseApplianceAdapter):
     ) -> None:
         """Start Home Connect SSE push listener (matches BaseApplianceAdapter interface)."""
         token = self.config.get(CONF_TOKEN)
-        if not token or self.config.get(CONF_USE_LOCAL):
+        if not token:
             return
 
         async def _on_event(payload: dict[str, Any]) -> None:
