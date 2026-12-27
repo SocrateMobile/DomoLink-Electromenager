@@ -19,6 +19,10 @@ except ImportError:  # pragma: no cover - lightweight test stubs
     class ConfigEntryNotReady(Exception):  # type: ignore[no-redef]
         """Fallback when running against minimal HA stubs."""
 from homeassistant.helpers import device_registry as dr
+try:
+    from homeassistant.helpers import area_registry as ar
+except ImportError:  # pragma: no cover - minimal test stubs
+    ar = None  # type: ignore[assignment]
 
 from .adapters.base import AdapterAuthError, AdapterConnectionError
 
@@ -139,9 +143,26 @@ async def ws_get_dashboard(
     user_prefs = await async_load_user_prefs(hass)
     plug_links = user_prefs.get("plug_links") or {}
     vol_caps = user_prefs.get("volume_caps") or {}
+    dev_reg = dr.async_get(hass) if hasattr(dr, "async_get") else None
+    area_reg = ar.async_get(hass) if (ar is not None and hasattr(ar, "async_get")) else None
     extra_power_w = 0.0
     for app in payload.get("appliances") or []:
         uid = app.get("uid", "")
+        if not app.get("room") and dev_reg is not None and area_reg is not None:
+            try:
+                dev_entry = dev_reg.async_get_device(identifiers={(DOMAIN, uid)})
+                area_id = getattr(dev_entry, "area_id", None) if dev_entry is not None else None
+                if not area_id and app.get("entry_id"):
+                    hub_entry = dev_reg.async_get_device(
+                        identifiers={(DOMAIN, str(app["entry_id"]))}
+                    )
+                    area_id = getattr(hub_entry, "area_id", None) if hub_entry is not None else None
+                if area_id:
+                    area_entry = area_reg.async_get_area(area_id)
+                    if area_entry is not None and getattr(area_entry, "name", None):
+                        app["room"] = str(area_entry.name)
+            except Exception:
+                pass
         link = plug_links.get(uid)
         if isinstance(link, dict):
             p_val = read_numeric_state(hass, str(link.get("power_entity") or ""))

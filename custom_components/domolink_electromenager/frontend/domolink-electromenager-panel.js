@@ -1827,9 +1827,11 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         </div>
 
         <div class="state-row">
-          <span class="state-pill" style="color:${stateInfo.color}">
-            <span class="state-dot ${stateInfo.pulse ? "pulse" : ""}" style="background:${stateInfo.color}"></span>
-            ${esc(stateInfo.label)}
+          <span class="state-pill" style="color:${!app.online && app.extra?.rate_limited_until ? "#f59e0b" : stateInfo.color}">
+            <span class="state-dot ${stateInfo.pulse ? "pulse" : ""}" style="background:${!app.online && app.extra?.rate_limited_until ? "#f59e0b" : stateInfo.color}"></span>
+            ${!app.online && app.extra?.rate_limited_until
+              ? `⏳ Pause quota API — reprise à ${esc(app.extra.rate_limited_until)}`
+              : esc(stateInfo.label)}
           </span>
           ${isRunningOrDelayed && countdownSec !== null && countdownSec !== undefined
             ? `<span class="countdown">⏱ ${formatDuration(countdownSec)}</span>`

@@ -4,10 +4,13 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta
 import json
+import logging
 import time
 from typing import Any, Callable, Coroutine
 
 import aiohttp
+
+_LOGGER = logging.getLogger(__name__)
 
 from ..const import (
     CMD_DOCK_RETURN,
@@ -145,6 +148,14 @@ class HomeConnectAdapter(BaseApplianceAdapter):
         if str(self.config.get(CONF_REGION, "eu")).lower() == "cn":
             return CHINA_API_BASE
         return DEFAULT_API_BASE
+
+    @property
+    def rate_limit_resume_hhmm(self) -> str | None:
+        """Return local HH:MM resume time while an HTTP 429 cooldown is active."""
+        remaining = self._rate_limited_until - time.monotonic()
+        if remaining <= 0:
+            return None
+        return (datetime.now() + timedelta(seconds=remaining)).strftime("%H:%M")
 
     def _headers(self) -> dict[str, str]:
         token = self.config.get(CONF_TOKEN, "")

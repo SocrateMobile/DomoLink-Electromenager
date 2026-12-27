@@ -92,6 +92,80 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
         self._prev_alerts: dict[str, set[str]] = {}
         self._started_empty: bool = False
         self._first_poll_done: bool = False
+        self._cache_store: Any = None
+        try:
+            from homeassistant.helpers.storage import Store  # noqa: PLC0415
+
+            self._cache_store = Store(hass, 1, f"{DOMAIN}.devices_cache.{entry.entry_id}")
+        except Exception:
+            self._cache_store = None
+
+    async def _async_save_devices_cache(self, devices: list[ApplianceDevice]) -> None:
+        """Persist a minimal snapshot of known appliances so they stay visible during 429 pauses."""
+        if self._cache_store is None or not devices:
+            return
+        payload = [
+            {
+                "uid": d.uid,
+                "entry_id": d.entry_id,
+                "native_id": d.native_id,
+                "brand": d.brand,
+                "brand_display": d.brand_display,
+                "adapter": d.adapter,
+                "model": d.model,
+                "name": d.name,
+                "category": d.category.value if hasattr(d.category, "value") else str(d.category),
+                "room": d.room,
+                "connection_mode": d.connection_mode,
+            }
+            for d in devices
+        ]
+        try:
+            await self._cache_store.async_save({"devices": payload})
+        except Exception as err:
+            _LOGGER.debug("Failed to persist devices cache for %s: %s", self.brand, err)
+
+    async def _async_load_cached_devices_offline(self) -> dict[str, ApplianceDevice]:
+        """Restore cached appliances as greyed-out offline cards during API rate-limit pauses."""
+        if self._cache_store is None:
+            return {}
+        try:
+            stored = await self._cache_store.async_load()
+        except Exception:
+            return {}
+        raw_list = stored.get("devices") if isinstance(stored, dict) else None
+        if not isinstance(raw_list, list):
+            return {}
+        resume_hhmm = getattr(self.adapter, "rate_limit_resume_hhmm", None)
+        out: dict[str, ApplianceDevice] = {}
+        for item in raw_list:
+            if not isinstance(item, dict) or not item.get("uid"):
+                continue
+            try:
+                cat = ApplianceCategory(str(item.get("category") or "other"))
+            except ValueError:
+                cat = ApplianceCategory.OTHER
+            extra: dict[str, Any] = {"cached_placeholder": True}
+            if resume_hhmm:
+                extra["rate_limited_until"] = resume_hhmm
+            dev = ApplianceDevice(
+                uid=str(item["uid"]),
+                entry_id=str(item.get("entry_id") or self.entry.entry_id),
+                native_id=str(item.get("native_id") or ""),
+                brand=str(item.get("brand") or self.brand),
+                brand_display=str(item.get("brand_display") or self.brand),
+                adapter=str(item.get("adapter") or ""),
+                model=str(item.get("model") or ""),
+                name=str(item.get("name") or "Appareil"),
+                category=cat,
+                room=item.get("room"),
+                connection_mode=str(item.get("connection_mode") or "cloud_rest"),
+                online=False,
+                state="offline",
+                extra=extra,
+            )
+            out[dev.uid] = dev
+        return out
 
     @property
     def show_sidebar_panel(self) -> bool:
@@ -139,11 +213,27 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
             raise UpdateFailed(f"Communication error with {self.brand}: {err}") from err
 
         result = {dev.uid: dev for dev in devices}
+        resume_hhmm = getattr(self.adapter, "rate_limit_resume_hhmm", None)
+        if result:
+            await self._async_save_devices_cache(devices)
+            if resume_hhmm:
+                for dev in result.values():
+                    dev.online = False
+                    dev.state = "offline"
+                    dev.extra["rate_limited_until"] = resume_hhmm
+        else:
+            cached = await self._async_load_cached_devices_offline()
+            if cached:
+                result = cached
+
+        live_devices = {
+            uid: d for uid, d in result.items() if not d.extra.get("cached_placeholder")
+        }
         if not self._first_poll_done:
             self._first_poll_done = True
-            self._started_empty = len(result) == 0
-        elif self._started_empty and result:
-            # Hub started empty (e.g. during a 429 cooldown) and devices are now back:
+            self._started_empty = len(live_devices) == 0
+        elif self._started_empty and live_devices:
+            # Hub started empty (e.g. during a 429 cooldown) and live devices are now back:
             # reload entry once so all HA platform entities (sensor, switch, button, etc.) are registered.
             self._started_empty = False
             if hasattr(self.hass, "async_create_task") and hasattr(self.hass, "config_entries"):

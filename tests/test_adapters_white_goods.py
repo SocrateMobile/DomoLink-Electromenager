@@ -1223,3 +1223,18 @@ def test_home_connect_push_first_and_conditional_pruning() -> None:
     assert len(devs2) == 1
     assert len(session.calls) == calls_before
 
+
+
+def test_home_connect_logger_and_429_resume_hhmm() -> None:
+    """Verify _LOGGER is defined in home_connect.py and rate_limit_resume_hhmm formats HH:MM."""
+    import time
+    from unittest.mock import MagicMock
+
+    from custom_components.domolink_electromenager.adapters import home_connect as hc_mod
+
+    assert hasattr(hc_mod, "_LOGGER")
+    adapter = hc_mod.HomeConnectAdapter(MagicMock(), {"token": "t"}, "entry_hc")
+    assert adapter.rate_limit_resume_hhmm is None
+    adapter._rate_limited_until = time.monotonic() + 3600
+    hhmm = adapter.rate_limit_resume_hhmm
+    assert hhmm is not None and len(hhmm) == 5 and ":" in hhmm
