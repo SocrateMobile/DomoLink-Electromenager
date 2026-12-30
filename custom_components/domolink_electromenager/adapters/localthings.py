@@ -510,6 +510,8 @@ class LocalThingsAdapter(BaseApplianceAdapter):
             )
             if is_on is None:
                 is_on = norm_state not in ("off",)
+            if child_lock is not None and "child_lock" not in controls:
+                extra["child_lock_readonly"] = True
 
             self._entity_map[native_id] = controls
             if prog_label_to_code:

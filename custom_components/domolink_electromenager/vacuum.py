@@ -78,11 +78,6 @@ class DomoLinkRobotVacuum(DomoLinkElectroEntity, StateVacuumEntity):
         )
         dev = self.appliance
         if dev is not None:
-            if (
-                dev.extra.get("battery") is not None
-                or dev.extra.get("battery_pct") is not None
-            ):
-                features |= VacuumEntityFeature.BATTERY
             if any(dev.supported_options.get(k) for k in _SUCTION_KEYS) or dev.extra.get(
                 "fan_speeds"
             ):
@@ -95,18 +90,6 @@ class DomoLinkRobotVacuum(DomoLinkElectroEntity, StateVacuumEntity):
         if dev is None:
             return None
         return _STATE_TO_ACTIVITY.get(dev.state, VacuumActivity.IDLE)
-
-    @property
-    def battery_level(self) -> int | None:
-        dev = self.appliance
-        if dev is None:
-            return None
-        val = (
-            dev.extra.get("battery")
-            if dev.extra.get("battery") is not None
-            else dev.extra.get("battery_pct")
-        )
-        return int(val) if val is not None else None
 
     @property
     def fan_speed(self) -> str | None:

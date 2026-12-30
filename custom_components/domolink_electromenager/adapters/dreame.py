@@ -524,9 +524,24 @@ class DreameAdapter(BaseApplianceAdapter):
         suction_raw = miot.get("suction_level", status.get("suction_level"))
         water_raw = miot.get("water_level", status.get("water_level"))
         clean_mode_raw = miot.get("cleaning_mode", status.get("cleaning_mode"))
+        is_compound_clean_mode = isinstance(clean_mode_raw, int) and clean_mode_raw > 3
         suction_label = SUCTION_LEVELS.get(suction_raw, str(suction_raw)) if suction_raw is not None else None
         water_label = WATER_LEVELS.get(water_raw, str(water_raw)) if water_raw is not None else None
-        clean_mode_label = CLEANING_MODES.get(clean_mode_raw, str(clean_mode_raw)) if clean_mode_raw is not None else None
+        if clean_mode_raw is None:
+            clean_mode_label = None
+        elif is_compound_clean_mode:
+            # Wash-station robots pack multiple flags into siid 4/piid 23 (mode is in low 2 bits).
+            clean_mode_label = CLEANING_MODES.get(clean_mode_raw & 0x03, str(clean_mode_raw))
+        else:
+            clean_mode_label = CLEANING_MODES.get(clean_mode_raw, str(clean_mode_raw))
+
+        robot_options: dict[str, list[str]] = {
+            "suction": list(SUCTION_LEVELS.values()),
+            "water_level": list(WATER_LEVELS.values()),
+            "mop_extend": ["on", "off"],
+        }
+        if not is_compound_clean_mode:
+            robot_options["cleaning_mode"] = list(CLEANING_MODES.values())
 
         dock = {
             "status": miot.get("dock_state", status.get("dock_state", "idle")),
@@ -603,14 +618,7 @@ class DreameAdapter(BaseApplianceAdapter):
             supports_stop=True,
             child_lock=bool(child_lock_raw) if child_lock_raw is not None else None,
             supported_programs=[] if is_mower else list(SUCTION_LEVELS.values()),
-            supported_options={}
-            if is_mower
-            else {
-                "suction": list(SUCTION_LEVELS.values()),
-                "water_level": list(WATER_LEVELS.values()),
-                "cleaning_mode": list(CLEANING_MODES.values()),
-                "mop_extend": ["on", "off"],
-            },
+            supported_options={} if is_mower else robot_options,
             consumables=consumables,
             alerts=alerts,
             extra=(

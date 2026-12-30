@@ -766,9 +766,9 @@ def test_ws_command_uid_only_and_new_sensors_vacuum() -> None:
         assert by_key["core_temperature"].exists_fn(dev) and by_key["core_temperature"].value_fn(dev) == 65.0
         assert by_key["delay_start"].exists_fn(dev) and by_key["delay_start"].value_fn(dev) == 600
 
-        # Verify vacuum entity reads battery_pct and suction_mode
+        # Verify vacuum entity reads suction_mode (battery is exposed via sensor.py per HA 2026.12)
         vac = DomoLinkRobotVacuum(coord, dev.uid)
-        assert vac.battery_level == 88
+        assert not hasattr(vac, "battery_level")
         assert vac.fan_speed == "Turbo"
         assert vac.fan_speed_list == ["Quiet", "Balanced", "Turbo", "Max"]
         await vac.async_set_fan_speed("Max")

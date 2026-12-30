@@ -120,10 +120,14 @@ const REMOTE_KEY_LABELS = {
   menu: "☰ Menu",
   setup: "⚙ Réglages",
   info: "ℹ Info",
-  channel_up: "CH +",
-  channel_down: "CH −",
+  channel_up: "Chaîne +",
+  channel_down: "Chaîne −",
+  ch_up: "Chaîne +",
+  ch_down: "Chaîne −",
   volume_up: "VOL +",
   volume_down: "VOL −",
+  vol_up: "VOL +",
+  vol_down: "VOL −",
   play_pause: "⏯ Lecture",
   mute: "🔇 Muet",
 };
@@ -189,7 +193,39 @@ const PHASE_LABELS_FR = {
   airWash: "Aération",
   cooling: "Refroidissement",
   finish: "Terminé",
+  Cleaning: "Nettoyage",
+  Standby: "Veille",
+  Paused: "En pause",
+  "Returning to charge": "Retour à la base",
+  Charging: "En charge",
+  "Charging Completed": "Charge terminée",
+  Mopping: "Lavage serpillère",
+  "Mop Drying": "Séchage serpillères",
+  "Mop Washing": "Lavage serpillères",
+  "Returning to wash": "Retour lavage",
+  Mapping: "Cartographie",
+  "Cleaning paused": "Nettoyage en pause",
+  "Auto-Emptying": "Vidage automatique",
+  "Spot cleaning": "Nettoyage localisé",
+  "Returning for dust collection": "Retour vidage",
+  "Cleaning washboard base": "Nettoyage base",
+  Sanitizing: "Assainissement",
 };
+
+const DOCK_LABELS_FR = {
+  status: "Statut",
+  auto_empty: "Vidage auto",
+  mop_wash: "Lavage serpillères",
+  hot_dry: "Séchage air chaud",
+  wash_water_temp: "Temp. eau lavage",
+};
+
+function formatOptionLabel(val) {
+  const low = String(val).toLowerCase();
+  if (low === "true" || low === "on") return "Oui";
+  if (low === "false" || low === "off") return "Non";
+  return String(val);
+}
 
 function programLabel(name) {
   const m = /Course_([0-9A-F]+)$/i.exec(String(name));
@@ -1941,12 +1977,20 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
             : ""}
         </div>
 
-        ${app.category === "refrigeration" && !app.program_name ? "" : `
+        ${(() => {
+          const hasProg = Boolean(app.program_name);
+          const pPhase = phaseLabel(app.program_phase);
+          if (isWinter || (!hasProg && !pPhase)) return "";
+          if (!hasProg && (app.category === "refrigeration" || app.category === "lawn_mower" || app.category === "robot_vacuum" || app.state === "off" || app.online === false)) {
+            return "";
+          }
+          return `
         <div class="program-line">
-          ${app.program_name ? `<strong>${esc(programLabel(app.program_name))}</strong>` : "Aucun programme actif"}
-          ${phaseLabel(app.program_phase) ? ` — <span style="color:#94a3b8">${esc(phaseLabel(app.program_phase))}</span>` : ""}
+          ${hasProg ? `<strong>${esc(programLabel(app.program_name))}</strong>` : ""}
+          ${pPhase ? `${hasProg ? " — " : ""}<span style="color:#94a3b8">${esc(pPhase)}</span>` : ""}
         </div>
-        `}
+        `;
+        })()}
 
         ${isRunningOrDelayed ? `
           <div class="progress-track">
@@ -2099,6 +2143,22 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
               </div>
             </div>
 
+            ${(() => {
+              const allPlugLinks = this._data?.user_prefs?.plug_links || {};
+              const activeUids = new Set((this._data?.appliances || []).map((a) => a.uid));
+              const orphanUids = Object.keys(allPlugLinks).filter((uid) => !activeUids.has(uid));
+              if (orphanUids.length === 0) return "";
+              return `
+            <div class="panel-box">
+              <h4>🧹 Nettoyage des associations de prises</h4>
+              <div style="font-size:0.84rem;color:#94a3b8;margin-bottom:10px">
+                ${orphanUids.length} ancienne${orphanUids.length > 1 ? "s" : ""} association${orphanUids.length > 1 ? "s" : ""} de prise correspond${orphanUids.length > 1 ? "ent" : ""} à des appareils qui n'existent plus dans DomoLink.
+              </div>
+              <button class="btn btn-sm" id="btn-clean-orphan-plugs">🧹 Oublier les anciens appareils (${orphanUids.length})</button>
+            </div>
+              `;
+            })()}
+
             <div class="btn-row" style="justify-content:flex-end">
               <button class="btn" id="settings-cancel">Fermer</button>
               <button class="btn btn-primary" id="settings-save">💾 Enregistrer</button>
@@ -2141,19 +2201,26 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
             </div>
           </div>
 
+          ${(() => {
+            const hasConsumables = (app.consumables || []).length > 0;
+            const isMultimedia = MULTIMEDIA_CATEGORIES.has(app.category);
+            const activeTab = !hasConsumables && this._modalTab === "consumables" ? "control" : this._modalTab;
+            return `
           <div class="modal-tabs">
-            <button class="tab-btn ${this._modalTab === "control" ? "active" : ""}" data-tab="control">Pilotage &amp; Programmes</button>
-            <button class="tab-btn ${this._modalTab === "telemetry" ? "active" : ""}" data-tab="telemetry">État &amp; Télémétrie</button>
-            <button class="tab-btn ${this._modalTab === "consumables" ? "active" : ""}" data-tab="consumables">Consommables &amp; Entretien</button>
-            <button class="tab-btn ${this._modalTab === "energy" ? "active" : ""}" data-tab="energy">Énergie &amp; Alertes</button>
+            <button class="tab-btn ${activeTab === "control" ? "active" : ""}" data-tab="control">${isMultimedia ? "Télécommande &amp; Sources" : "Pilotage &amp; Programmes"}</button>
+            <button class="tab-btn ${activeTab === "telemetry" ? "active" : ""}" data-tab="telemetry">État &amp; Télémétrie</button>
+            ${hasConsumables ? `<button class="tab-btn ${activeTab === "consumables" ? "active" : ""}" data-tab="consumables">Consommables &amp; Entretien</button>` : ""}
+            <button class="tab-btn ${activeTab === "energy" ? "active" : ""}" data-tab="energy">Énergie &amp; Alertes</button>
           </div>
 
           <div class="modal-body">
-            ${this._modalTab === "control" ? this._renderModalControl(app) : ""}
-            ${this._modalTab === "telemetry" ? this._renderModalTelemetry(app) : ""}
-            ${this._modalTab === "consumables" ? this._renderModalConsumables(app) : ""}
-            ${this._modalTab === "energy" ? this._renderModalEnergy(app) : ""}
+            ${activeTab === "control" ? this._renderModalControl(app) : ""}
+            ${activeTab === "telemetry" ? this._renderModalTelemetry(app) : ""}
+            ${activeTab === "consumables" ? this._renderModalConsumables(app) : ""}
+            ${activeTab === "energy" ? this._renderModalEnergy(app) : ""}
           </div>
+            `;
+          })()}
         </div>
       </div>
     `;
@@ -2270,7 +2337,7 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
       <div class="panel-box">
         <h4>${isMultimedia ? "Alimentation & Lecture" : "Actions principales"}</h4>
         <div class="btn-row">
-          ${app.supports_power ? `
+          ${app.supports_power && !(isRefrig && app.is_on) ? `
             <button class="btn ${app.is_on ? "" : "btn-primary"} modal-cmd" data-cmd="${app.is_on ? "power_off" : "power_on"}">
               ⏻ ${app.is_on ? "Éteindre" : "Allumer"}
             </button>
@@ -2292,11 +2359,11 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
               🔁 Répéter : ${esc(extra.repeat)}
             </button>
           ` : ""}
-          ${app.child_lock !== null && app.child_lock !== undefined ? `
-            <button class="btn modal-cmd-lock" data-lock="${app.child_lock ? "false" : "true"}">
-              🔒 Sécurité enfant : ${app.child_lock ? "Active" : "Inactive"}
-            </button>
-          ` : ""}
+          ${app.child_lock !== null && app.child_lock !== undefined ? (
+            extra.child_lock_readonly
+              ? `<span style="display:inline-flex;align-items:center;padding:6px 12px;border-radius:8px;background:rgba(148,163,184,0.12);color:#cbd5e1;font-size:0.84rem">🔒 Sécurité enfant : ${app.child_lock ? "Active" : "Inactive"}</span>`
+              : `<button class="btn modal-cmd-lock" data-lock="${app.child_lock ? "false" : "true"}">🔒 Sécurité enfant : ${app.child_lock ? "Active" : "Inactive"}</button>`
+          ) : ""}
         </div>
       </div>
 
@@ -2359,55 +2426,73 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         </div>
       ` : ""}
 
+      ${(() => {
+        const showPrograms = programs.length > 0 && !(app.category === "robot_vacuum" && (options.suction || options.suction_level));
+        const showTemp = app.min_temp !== null && app.max_temp !== null && !(isRefrig && Object.keys(numericControls).length > 0);
+        const showDelay = Boolean(app.supports_delay_start);
+        const validOptions = Object.entries(options).filter(([, optVals]) => Array.isArray(optVals) && optVals.length > 0);
+        if (!showPrograms && !showTemp && !showDelay && validOptions.length === 0) return "";
+        return `
       <div class="panel-box">
         <h4>${isMultimedia ? "Source & Modes" : "Programme & Paramètres"}</h4>
         <div class="control-grid">
-          ${programs.length > 0 ? `
+          ${showPrograms ? `
             <div class="field">
               <label>${isMultimedia ? "Source / Entrée" : "Programme"}</label>
               <select id="ctrl-program">
+                ${!programs.includes(app.program_name) ? `<option value="" selected disabled>—</option>` : ""}
                 ${programs.map((p) => `<option value="${esc(p)}" ${p === app.program_name ? "selected" : ""}>${esc(p)}</option>`).join("")}
               </select>
             </div>
           ` : ""}
 
-          ${app.min_temp !== null && app.max_temp !== null ? `
+          ${showTemp ? `
             <div class="field">
               <label>Température cible (${app.min_temp}°C – ${app.max_temp}°C)</label>
               <input type="number" id="ctrl-temp" min="${app.min_temp}" max="${app.max_temp}" value="${app.target_temp ?? app.min_temp}" />
             </div>
           ` : ""}
 
-          ${app.supports_delay_start ? `
+          ${showDelay ? `
             <div class="field">
               <label>Départ différé (minutes)</label>
               <input type="number" id="ctrl-delay" min="0" max="1440" step="15" value="${Math.round((app.delay_start_seconds || 0) / 60)}" />
             </div>
           ` : ""}
 
-          ${Object.entries(options).filter(([, optVals]) => Array.isArray(optVals) && optVals.length > 0).map(([optKey, optVals]) => {
+          ${validOptions.map(([optKey, optVals]) => {
             const rawCurrent = optKey === "spin_speed"
               ? app.spin_speed
               : optKey === "dryness_level"
                 ? app.dryness_level
                 : app.extra?.[optKey];
-            const currentVal = typeof rawCurrent === "boolean" ? (rawCurrent ? "on" : "off") : rawCurrent;
+            const normCur = rawCurrent === null || rawCurrent === undefined
+              ? ""
+              : typeof rawCurrent === "boolean"
+                ? (optVals.some((v) => String(v).toLowerCase() === "true") ? (rawCurrent ? "true" : "false") : (rawCurrent ? "on" : "off"))
+                : String(rawCurrent);
+            const hasMatch = normCur !== "" && optVals.some((v) => String(v).toLowerCase() === normCur.toLowerCase());
             return `
             <div class="field">
               <label>${esc(OPTION_LABELS_FR[optKey] || optKey)}</label>
               <select class="ctrl-option" data-opt="${esc(optKey)}">
-                ${(optVals || []).map((v) => `<option value="${esc(v)}" ${String(currentVal ?? "").toLowerCase() === String(v).toLowerCase() ? "selected" : ""}>${esc(v)}</option>`).join("")}
+                ${!hasMatch ? `<option value="" selected disabled>—</option>` : ""}
+                ${(optVals || []).map((v) => `<option value="${esc(v)}" ${hasMatch && normCur.toLowerCase() === String(v).toLowerCase() ? "selected" : ""}>${esc(formatOptionLabel(v))}</option>`).join("")}
               </select>
             </div>
           `;
           }).join("")}
         </div>
+        ${(showPrograms || showTemp || showDelay) ? `
         <div class="btn-row" style="margin-top:12px">
-          ${programs.length > 0 ? `<button class="btn btn-primary" id="btn-apply-program">${isMultimedia ? "Changer de source" : "Appliquer programme"}</button>` : ""}
-          ${app.min_temp !== null && app.max_temp !== null ? `<button class="btn" id="btn-apply-temp">Régler température</button>` : ""}
-          ${app.supports_delay_start ? `<button class="btn" id="btn-apply-delay">Régler départ différé</button>` : ""}
+          ${showPrograms ? `<button class="btn btn-primary" id="btn-apply-program">${isMultimedia ? "Changer de source" : "Appliquer programme"}</button>` : ""}
+          ${showTemp ? `<button class="btn" id="btn-apply-temp">Régler température</button>` : ""}
+          ${showDelay ? `<button class="btn" id="btn-apply-delay">Régler départ différé</button>` : ""}
         </div>
+        ` : ""}
       </div>
+        `;
+      })()}
     `;
   }
 
@@ -2420,25 +2505,52 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     const suctionVal = extra.suction || extra.suction_level || extra.suction_mode || extra.suction_speed;
     const dockInfo = extra.dock;
 
+    const isMultimedia = MULTIMEDIA_CATEGORIES.has(app.category);
+    const pPhase = phaseLabel(app.program_phase);
+    const detailItems = [];
+    if (app.category !== "refrigeration") {
+      if (app.program_name && !(app.category === "robot_vacuum" && suctionVal && app.program_name === suctionVal)) {
+        detailItems.push([isMultimedia ? "Source" : "Programme", programLabel(app.program_name)]);
+      }
+      if (!isMultimedia && pPhase) detailItems.push(["Phase", pPhase]);
+      if (!isMultimedia && app.remaining_seconds !== null && app.remaining_seconds !== undefined) {
+        detailItems.push(["Restant", formatDuration(app.remaining_seconds)]);
+      }
+      if (!isMultimedia && app.elapsed_seconds !== null && app.elapsed_seconds !== undefined) {
+        detailItems.push(["Écoulé", formatDuration(app.elapsed_seconds)]);
+      }
+    }
+    if (app.spin_speed) detailItems.push(["Essorage", app.spin_speed]);
+    if (app.dryness_level) detailItems.push(["Séchage", app.dryness_level]);
+    if (app.door_open !== null && app.door_open !== undefined) {
+      detailItems.push(["Porte", app.door_open ? "Ouverte" : "Fermée"]);
+    }
+    if (extra.core_temp !== undefined && extra.core_temp !== null) {
+      detailItems.push([
+        "Sonde à cœur",
+        `${extra.core_temp}°C${extra.core_target_temp !== undefined && extra.core_target_temp !== null ? ` / ${extra.core_target_temp}°C` : ""}`,
+      ]);
+    }
+    if (extra.cleaned_area_m2 !== undefined && extra.cleaned_area_m2 !== null) {
+      detailItems.push(["Surface nettoyée", `${extra.cleaned_area_m2} m²`]);
+    }
+    if (suctionVal) detailItems.push(["Aspiration", suctionVal]);
+    if (extra.water_level) detailItems.push(["Débit d'eau", extra.water_level]);
+    if (extra.cleaning_mode) detailItems.push(["Mode de nettoyage", extra.cleaning_mode]);
+
+    const dockEntries = dockInfo && typeof dockInfo === "object"
+      ? Object.entries(dockInfo).filter(([, v]) => v !== null && v !== undefined && v !== "")
+      : [];
+
     return `
+      ${detailItems.length > 0 ? `
       <div class="panel-box">
         <h4>État détaillé</h4>
         <div class="kv-grid">
-          ${app.category !== "refrigeration" ? `
-            <div class="kv-item"><div class="kv-k">Programme</div><div class="kv-v">${esc(app.program_name ? programLabel(app.program_name) : "—")}</div></div>
-            <div class="kv-item"><div class="kv-k">Phase</div><div class="kv-v">${esc(phaseLabel(app.program_phase) || "—")}</div></div>
-            <div class="kv-item"><div class="kv-k">Restant</div><div class="kv-v">${formatDuration(app.remaining_seconds)}</div></div>
-            <div class="kv-item"><div class="kv-k">Écoulé</div><div class="kv-v">${formatDuration(app.elapsed_seconds)}</div></div>
-          ` : ""}
-          ${app.spin_speed ? `<div class="kv-item"><div class="kv-k">Essorage</div><div class="kv-v">${esc(app.spin_speed)}</div></div>` : ""}
-          ${app.dryness_level ? `<div class="kv-item"><div class="kv-k">Séchage</div><div class="kv-v">${esc(app.dryness_level)}</div></div>` : ""}
-          ${app.door_open !== null && app.door_open !== undefined ? `<div class="kv-item"><div class="kv-k">Porte</div><div class="kv-v">${app.door_open ? "Ouverte" : "Fermée"}</div></div>` : ""}
-          ${extra.core_temp !== undefined && extra.core_temp !== null ? `<div class="kv-item"><div class="kv-k">Sonde à cœur</div><div class="kv-v">${esc(extra.core_temp)}°C${extra.core_target_temp !== undefined && extra.core_target_temp !== null ? ` / ${esc(extra.core_target_temp)}°C` : ""}</div></div>` : ""}
-          ${extra.cleaned_area_m2 !== undefined && extra.cleaned_area_m2 !== null ? `<div class="kv-item"><div class="kv-k">Surface nettoyée</div><div class="kv-v">${esc(extra.cleaned_area_m2)} m²</div></div>` : ""}
-          ${suctionVal ? `<div class="kv-item"><div class="kv-k">Aspiration</div><div class="kv-v">${esc(suctionVal)}</div></div>` : ""}
-          ${extra.water_level ? `<div class="kv-item"><div class="kv-k">Débit d'eau</div><div class="kv-v">${esc(extra.water_level)}</div></div>` : ""}
+          ${detailItems.map(([k, v]) => `<div class="kv-item"><div class="kv-k">${esc(k)}</div><div class="kv-v">${esc(v)}</div></div>`).join("")}
         </div>
       </div>
+      ` : ""}
 
       ${zones && (!Array.isArray(zones) || zones.length > 0) ? `
         <div class="panel-box">
@@ -2459,13 +2571,17 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         </div>
       ` : ""}
 
-      ${dockInfo && typeof dockInfo === "object" && Object.keys(dockInfo).length > 0 ? `
+      ${dockEntries.length > 0 ? `
         <div class="panel-box">
           <h4>Station d'accueil</h4>
           <div class="kv-grid">
-            ${Object.entries(dockInfo).map(([k, v]) => `
-              <div class="kv-item"><div class="kv-k">${esc(k)}</div><div class="kv-v">${esc(typeof v === "boolean" ? (v ? "Oui" : "Non") : v)}</div></div>
-            `).join("")}
+            ${dockEntries.map(([k, v]) => {
+              const label = DOCK_LABELS_FR[k] || k;
+              let valStr = typeof v === "boolean" ? (v ? "Oui" : "Non") : String(v);
+              if (k === "status" && valStr.toLowerCase() === "idle") valStr = "Inactif";
+              if (k === "wash_water_temp" && !valStr.includes("°")) valStr = `${valStr} °C`;
+              return `<div class="kv-item"><div class="kv-k">${esc(label)}</div><div class="kv-v">${esc(valStr)}</div></div>`;
+            }).join("")}
           </div>
         </div>
       ` : ""}
@@ -2555,16 +2671,22 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     const energySensors = helpers.energy_sensors || [];
     const effPower = app.plug_power_w ?? app.power_w;
     const effEnergy = app.plug_energy_kwh ?? app.energy_kwh_total;
+    const hasWater = app.water_l_cycle !== null && app.water_l_cycle !== undefined;
+    const energyItems = [];
+    if (effPower !== null && effPower !== undefined) energyItems.push(["Puissance instantanée", `${effPower} W`]);
+    if (app.energy_kwh_cycle !== null && app.energy_kwh_cycle !== undefined) energyItems.push(["Énergie (cycle)", `${app.energy_kwh_cycle} kWh`]);
+    if (effEnergy !== null && effEnergy !== undefined) energyItems.push(["Énergie (totale)", `${effEnergy} kWh`]);
+    if (hasWater) energyItems.push(["Eau (cycle)", `${app.water_l_cycle} L`]);
+
     return `
+      ${energyItems.length > 0 ? `
       <div class="panel-box">
-        <h4>Énergie &amp; Eau</h4>
+        <h4>${hasWater ? "Énergie &amp; Eau" : "Énergie"}</h4>
         <div class="kv-grid">
-          <div class="kv-item"><div class="kv-k">Puissance instantanée</div><div class="kv-v">${effPower ?? "—"} W</div></div>
-          <div class="kv-item"><div class="kv-k">Énergie (cycle)</div><div class="kv-v">${app.energy_kwh_cycle ?? "—"} kWh</div></div>
-          <div class="kv-item"><div class="kv-k">Énergie (totale)</div><div class="kv-v">${effEnergy ?? "—"} kWh</div></div>
-          ${app.category !== "refrigeration" ? `<div class="kv-item"><div class="kv-k">Eau (cycle)</div><div class="kv-v">${app.water_l_cycle ?? "—"} L</div></div>` : ""}
+          ${energyItems.map(([k, v]) => `<div class="kv-item"><div class="kv-k">${esc(k)}</div><div class="kv-v">${esc(v)}</div></div>`).join("")}
         </div>
       </div>
+      ` : ""}
 
       <div class="panel-box">
         <h4>🔌 Associer une prise connectée (optionnel)</h4>
@@ -2633,6 +2755,18 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
       root.getElementById("settings-cancel")?.addEventListener("click", closeSettings);
       root.getElementById("settings-backdrop")?.addEventListener("click", (e) => {
         if (e.target.id === "settings-backdrop") closeSettings();
+      });
+      root.getElementById("btn-clean-orphan-plugs")?.addEventListener("click", async () => {
+        const allPlugLinks = this._data?.user_prefs?.plug_links || {};
+        const activeUids = new Set((this._data?.appliances || []).map((a) => a.uid));
+        const patch = {};
+        Object.keys(allPlugLinks).forEach((uid) => {
+          if (!activeUids.has(uid)) patch[uid] = null;
+        });
+        if (Object.keys(patch).length > 0) {
+          await this.savePrefs({ plug_links: patch }, "Anciennes associations de prises supprimées.");
+          this.render();
+        }
       });
       root.getElementById("settings-save")?.addEventListener("click", async () => {
         await this.savePrefs({
@@ -2859,6 +2993,7 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
       });
       root.querySelectorAll(".ctrl-option").forEach((sel) => {
         sel.addEventListener("change", () => {
+          if (!sel.value) return;
           this.sendCommand(selectedApp, "set_option", { option: sel.dataset.opt, value: sel.value });
         });
       });
