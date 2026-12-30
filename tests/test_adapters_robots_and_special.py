@@ -431,6 +431,7 @@ def test_dreame_miot_normalization_and_commands() -> None:
                         "did": "dr_1",
                         "model": "dreame.vacuum.r2394",
                         "customName": "L20 Ultra",
+                        "bindDomain": "eu.iot.dreame.tech:10042",
                         "rooms": [{"id": 1, "name": "Salon"}],
                     }
                 ]
@@ -462,7 +463,7 @@ def test_dreame_miot_normalization_and_commands() -> None:
             ]
         }
     }
-    sent_payloads: list[dict[str, Any]] = []
+    sent_calls: list[tuple[str, dict[str, Any]]] = []
     responses = [
         _FakeResponse(200, devices_resp),
         _FakeResponse(200, props_resp_1),
@@ -473,8 +474,9 @@ def test_dreame_miot_normalization_and_commands() -> None:
     session = MagicMock()
 
     def _next(*args: Any, **kwargs: Any) -> _FakeResponse:
+        url = str(args[1]) if len(args) > 1 else ""
         if kwargs.get("json") is not None:
-            sent_payloads.append(kwargs["json"])
+            sent_calls.append((url, kwargs["json"]))
         if len(responses) > 1:
             return responses.pop(0)
         return responses[0]
@@ -503,32 +505,47 @@ def test_dreame_miot_normalization_and_commands() -> None:
             "mop_pad": 86,
             "silver_ion": 92,
         }
+        # Verify per-device bindDomain path & cloud "data" envelope on get_properties
+        assert sent_calls[1][0].endswith("/dreame-iot-com-10042/device/sendCommand")
+        assert sent_calls[1][1]["did"] == "dr_1"
+        assert sent_calls[1][1]["data"]["method"] == "get_properties"
 
-        # Verify corrected dock actions (never siid 4/aiid 1!)
+        # Verify corrected dock actions wrapped in "data" envelope with "did" inside params
         await adapter.async_execute_command("dr_1", CMD_DOCK_EMPTY)
-        assert sent_payloads[-1]["params"] == {"siid": 15, "aiid": 1, "in": []}
+        assert sent_calls[-1][0].endswith("/dreame-iot-com-10042/device/sendCommand")
+        assert sent_calls[-1][1]["data"]["params"] == {"did": "dr_1", "siid": 15, "aiid": 1, "in": []}
 
         await adapter.async_execute_command("dr_1", CMD_DOCK_WASH_MOP)
-        assert sent_payloads[-1]["params"] == {"siid": 4, "aiid": 4, "in": [{"piid": 10, "value": "2,1"}]}
+        assert sent_calls[-1][1]["data"]["params"] == {
+            "did": "dr_1",
+            "siid": 4,
+            "aiid": 4,
+            "in": [{"piid": 10, "value": "2,1"}],
+        }
 
         await adapter.async_execute_command("dr_1", CMD_DOCK_DRY_MOP)
-        assert sent_payloads[-1]["params"] == {"siid": 4, "aiid": 4, "in": [{"piid": 10, "value": "3,1"}]}
+        assert sent_calls[-1][1]["data"]["params"] == {
+            "did": "dr_1",
+            "siid": 4,
+            "aiid": 4,
+            "in": [{"piid": 10, "value": "3,1"}],
+        }
 
         # Verify CMD_SET_PROGRAM sets suction (siid 4 / piid 4), not empty room clean
         await adapter.async_execute_command("dr_1", CMD_SET_PROGRAM, {"program": "Turbo"})
-        assert sent_payloads[-1]["method"] == "set_properties"
-        assert sent_payloads[-1]["params"] == [{"siid": 4, "piid": 4, "value": 3}]
+        assert sent_calls[-1][1]["data"]["method"] == "set_properties"
+        assert sent_calls[-1][1]["data"]["params"] == [{"did": "dr_1", "siid": 4, "piid": 4, "value": 3}]
 
-        # Verify cleaning_mode (4/23) and child_lock (4/27)
+        # Verify cleaning_mode (4/23) and child_lock (4/27) include did
         await adapter.async_execute_command(
             "dr_1", CMD_SET_OPTION, {"option": "cleaning_mode", "value": "Mop"}
         )
-        assert sent_payloads[-1]["params"] == [{"siid": 4, "piid": 23, "value": 1}]
+        assert sent_calls[-1][1]["data"]["params"] == [{"did": "dr_1", "siid": 4, "piid": 23, "value": 1}]
 
         from custom_components.domolink_electromenager.const import CMD_SET_CHILD_LOCK
 
         await adapter.async_execute_command("dr_1", CMD_SET_CHILD_LOCK, {"enabled": False})
-        assert sent_payloads[-1]["params"] == [{"siid": 4, "piid": 27, "value": False}]
+        assert sent_calls[-1][1]["data"]["params"] == [{"did": "dr_1", "siid": 4, "piid": 27, "value": False}]
 
     asyncio.run(_run())
 

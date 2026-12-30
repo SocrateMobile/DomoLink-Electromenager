@@ -4,10 +4,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 from typing import Any
 from urllib.parse import quote
 
 import aiohttp
+
+_LOGGER = logging.getLogger(__name__)
 
 from ..const import (
     CMD_DOCK_DRY_MOP,
@@ -188,6 +191,66 @@ class DreameAdapter(BaseApplianceAdapter):
         self._tenant_id: str = "000002" if self._account_type == "mova" else "000000"
         self._basic_auth: str = MOVA_BASIC_AUTH if self._account_type == "mova" else DREAME_BASIC_AUTH
         self._user_agent: str = MOVA_USER_AGENT if self._account_type == "mova" else DREAME_USER_AGENT
+        self._device_cmd_paths: dict[str, str] = {}
+        self._rpc_id: int = 0
+
+    def _next_rpc_id(self) -> int:
+        self._rpc_id = (self._rpc_id % 100000) + 1
+        return self._rpc_id
+
+    @staticmethod
+    def _resolve_cmd_path(bind_domain: str | None) -> str:
+        """Build per-device Dreame sendCommand path from listV2 bindDomain."""
+        if not bind_domain:
+            return "/dreame-iot-com-10000/device/sendCommand"
+        bd = str(bind_domain).strip().lstrip("/")
+        if bd.startswith("dreame-iot-com-"):
+            return f"/{bd.split('/')[0]}/device/sendCommand"
+        if ":" in bd:
+            port_part = bd.rsplit(":", 1)[-1].strip()
+            if port_part.isdigit():
+                return f"/dreame-iot-com-{port_part}/device/sendCommand"
+        first = bd.split(".", 1)[0].strip()
+        if first and first.lower() not in ("eu", "us", "cn", "sg", "ru", "in", "iot", "dreame", "mova"):
+            return f"/dreame-iot-com-{first}/device/sendCommand"
+        return "/dreame-iot-com-10000/device/sendCommand"
+
+    async def _send_miot_rpc(
+        self,
+        native_id: str,
+        method: str,
+        params: Any,
+    ) -> Any:
+        """Send a MIoT RPC using Dreame's cloud 'data' envelope (or direct local MIoT)."""
+        rpc_id = self._next_rpc_id()
+        if method == "action" and isinstance(params, dict):
+            enriched_params: Any = {"did": native_id, **params}
+        elif method in ("get_properties", "set_properties") and isinstance(params, list):
+            enriched_params = [
+                ({"did": native_id, **item} if isinstance(item, dict) else item)
+                for item in params
+            ]
+        else:
+            enriched_params = params
+
+        rpc = {
+            "did": native_id,
+            "id": rpc_id,
+            "method": method,
+            "params": enriched_params,
+        }
+        if self._is_local:
+            return await self._local_send(rpc)
+
+        path = self._device_cmd_paths.get(
+            native_id, "/dreame-iot-com-10000/device/sendCommand"
+        )
+        envelope = {
+            "did": native_id,
+            "id": rpc_id,
+            "data": rpc,
+        }
+        return await self._cloud_request("POST", path, envelope)
 
     @property
     def _is_local(self) -> bool:
@@ -330,38 +393,65 @@ class DreameAdapter(BaseApplianceAdapter):
         """Query live MIoT properties via get_properties (listV2 does not include them)."""
         collected: list[dict[str, Any]] = []
         batch_size = 15
+        path = self._device_cmd_paths.get(
+            native_id, "/dreame-iot-com-10000/device/sendCommand"
+        )
         for idx in range(0, len(_POLL_MIOT_KEYS), batch_size):
             batch = _POLL_MIOT_KEYS[idx : idx + batch_size]
-            payload = {
-                "did": native_id,
-                "id": idx // batch_size + 1,
-                "method": "get_properties",
-                "params": [
-                    {"did": native_id, "siid": siid, "piid": piid}
-                    for siid, piid in batch
-                ],
-            }
+            prop_params = [
+                {"did": native_id, "siid": siid, "piid": piid}
+                for siid, piid in batch
+            ]
             try:
-                if self._is_local:
-                    resp = await self._local_send(payload)
-                else:
-                    resp = await self._cloud_request(
-                        "POST", "/dreame-iot-com-10000/device/sendCommand", payload
-                    )
-            except (AdapterConnectionError, AdapterAuthError):
+                resp = await self._send_miot_rpc(
+                    native_id, "get_properties", prop_params
+                )
+            except (AdapterConnectionError, AdapterAuthError) as err:
+                _LOGGER.warning(
+                    "Dreame get_properties failed for %s (%s): %s",
+                    native_id,
+                    path,
+                    err,
+                )
                 break
-            except Exception:
+            except Exception as err:
+                _LOGGER.warning(
+                    "Dreame get_properties unexpected error for %s (%s): %s",
+                    native_id,
+                    path,
+                    err,
+                )
                 break
             if not isinstance(resp, dict):
+                _LOGGER.warning(
+                    "Dreame get_properties non-dict response for %s (%s): %r",
+                    native_id,
+                    path,
+                    resp,
+                )
                 continue
             data_field = resp.get("data")
             if isinstance(data_field, dict) and isinstance(data_field.get("result"), list):
                 items = data_field["result"]
+            elif (
+                isinstance(data_field, dict)
+                and isinstance(data_field.get("data"), dict)
+                and isinstance(data_field["data"].get("result"), list)
+            ):
+                items = data_field["data"]["result"]
             elif isinstance(resp.get("result"), list):
                 items = resp["result"]
             elif isinstance(data_field, list):
                 items = data_field
             else:
+                _LOGGER.warning(
+                    "Dreame get_properties returned no result for %s (%s): code=%s msg=%s keys=%s",
+                    native_id,
+                    path,
+                    resp.get("code"),
+                    resp.get("msg") or resp.get("message"),
+                    list(resp.keys()),
+                )
                 items = []
             for item in items:
                 if not isinstance(item, dict):
@@ -384,6 +474,10 @@ class DreameAdapter(BaseApplianceAdapter):
             if not native_id:
                 continue
             enriched = dict(raw)
+            if enriched.get("bindDomain"):
+                self._device_cmd_paths[native_id] = self._resolve_cmd_path(
+                    str(enriched["bindDomain"])
+                )
             is_online = bool(enriched.get("online", True))
             model_low = str(enriched.get("model") or "").lower()
             has_props = bool(enriched.get("properties") or enriched.get("miot"))
@@ -568,38 +662,28 @@ class DreameAdapter(BaseApplianceAdapter):
 
         if command == CMD_START and (params.get("rooms") or params.get("segments")):
             segments = params.get("segments") or params.get("rooms") or []
-            payload = {
-                "did": appliance_id,
-                "method": "action",
-                "params": {"siid": 4, "aiid": 1, "in": [{"piid": 10, "value": segments}]},
-            }
+            rpc_method = "action"
+            rpc_params: Any = {"siid": 4, "aiid": 1, "in": [{"piid": 10, "value": segments}]}
         elif command in action_map:
-            payload = {"did": appliance_id, "method": "action", "params": action_map[command]}
+            rpc_method = "action"
+            rpc_params = action_map[command]
         elif command == CMD_SET_PROGRAM:
             segments = params.get("segments") or params.get("rooms")
             if segments:
-                payload = {
-                    "did": appliance_id,
-                    "method": "action",
-                    "params": {"siid": 4, "aiid": 1, "in": [{"piid": 10, "value": segments}]},
-                }
+                rpc_method = "action"
+                rpc_params = {"siid": 4, "aiid": 1, "in": [{"piid": 10, "value": segments}]}
             elif params.get("program") is not None:
                 prog_val = params["program"]
                 suction_code = rev_suction.get(str(prog_val).lower(), prog_val)
-                payload = {
-                    "did": appliance_id,
-                    "method": "set_properties",
-                    "params": [{"siid": 4, "piid": 4, "value": suction_code}],
-                }
+                rpc_method = "set_properties"
+                rpc_params = [{"siid": 4, "piid": 4, "value": suction_code}]
             else:
                 raise AdapterConnectionError("Dreame set_program requires a program or non-empty segments")
         elif command == CMD_SET_CHILD_LOCK:
-            payload = {
-                "did": appliance_id,
-                "method": "set_properties",
-                "params": [{"siid": 4, "piid": 27, "value": bool(params.get("enabled", True))}],
-            }
+            rpc_method = "set_properties"
+            rpc_params = [{"siid": 4, "piid": 27, "value": bool(params.get("enabled", True))}]
         elif command == CMD_SET_OPTION:
+            rpc_method = "set_properties"
             if "option" in params:
                 opt = str(params["option"])
                 val = params.get("value")
@@ -613,9 +697,9 @@ class DreameAdapter(BaseApplianceAdapter):
                     prop = {"siid": 4, "piid": 46, "value": str(val).lower() in ("on", "true", "1") or val is True}
                 else:
                     prop = {"option": opt, "value": val}
-                payload = {"did": appliance_id, "method": "set_properties", "params": [prop]}
+                rpc_params = [prop]
             else:
-                payload = {"did": appliance_id, "method": "set_properties", "params": params}
+                rpc_params = params
         elif command == CMD_RESET_CONSUMABLE:
             key = str(params.get("key", "main_brush"))
             siid_map = {
@@ -628,21 +712,12 @@ class DreameAdapter(BaseApplianceAdapter):
                 "detergent": 20,
                 "dust_bag": 21,
             }
-            payload = {
-                "did": appliance_id,
-                "method": "action",
-                "params": {"siid": siid_map.get(key, 9), "aiid": 1, "in": [key]},
-            }
+            rpc_method = "action"
+            rpc_params = {"siid": siid_map.get(key, 9), "aiid": 1, "in": [key]}
         else:
             raise AdapterConnectionError(f"Unsupported Dreame command: {command}")
 
-        if self._is_local:
-            await self._local_send(payload)
-            return
-
-        await self._cloud_request(
-            "POST", "/dreame-iot-com-10000/device/sendCommand", payload
-        )
+        await self._send_miot_rpc(appliance_id, rpc_method, rpc_params)
 
 
 class MovaAdapter(DreameAdapter):
