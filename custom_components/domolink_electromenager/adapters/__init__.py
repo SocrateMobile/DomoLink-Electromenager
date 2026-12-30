@@ -21,6 +21,7 @@ from .irobot import IRobotAdapter
 from .lg_thinq import LgThinqAdapter
 from .liebherr import LiebherrAdapter
 from .localthings import LocalThingsAdapter
+from .manual_power import ManualPowerAdapter
 from .miele import MieleAdapter
 from .multimedia import (
     DenonAdapter,
@@ -76,6 +77,7 @@ ADAPTER_REGISTRY: dict[str, type[BaseApplianceAdapter]] = {
     "connectlife": ConnectLifeAdapter,
     "smartthings": SmartThingsAdapter,
     "samsung_local": LocalThingsAdapter,
+    "manual_power": ManualPowerAdapter,
     "lg_thinq": LgThinqAdapter,
     "liebherr": LiebherrAdapter,
     "cookidoo": CookidooAdapter,

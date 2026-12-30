@@ -128,6 +128,38 @@ def _build_auth_schema(brand: str, defaults: dict[str, Any] | None = None) -> vo
     elif auth_type == "ha_bridge":
         # Zero credentials required — bridges directly to an existing local HA integration
         return vol.Schema({})
+    elif auth_type == "manual_power":
+        cat_choices = {
+            "cooking": "Cuisson & Plaque / Four",
+            "laundry": "Lavage & Séchage",
+            "dishwasher": "Lave-vaisselle",
+            "refrigeration": "Froid & Congélateur",
+            "coffee": "Café & Boissons",
+            "lawn_mower": "Tondeuse Robot",
+            "air_treatment": "Traitement de l'air",
+            "other": "Autre appareil",
+        }
+        try:
+            from homeassistant.helpers.selector import (  # noqa: PLC0415
+                EntitySelector,
+                EntitySelectorConfig,
+            )
+
+            power_sel: Any = EntitySelector(EntitySelectorConfig(domain="sensor", device_class="power"))
+            energy_sel: Any = EntitySelector(EntitySelectorConfig(domain="sensor", device_class="energy"))
+            switch_sel: Any = EntitySelector(EntitySelectorConfig(domain=["switch", "input_boolean"]))
+        except Exception:
+            power_sel = str
+            energy_sel = str
+            switch_sel = str
+        fields[vol.Required("device_name", default=d.get("device_name", ""))] = str
+        fields[vol.Required("category", default=d.get("category", "cooking"))] = vol.In(cat_choices)
+        fields[vol.Optional("room", default=d.get("room", ""))] = str
+        fields[vol.Required("power_entity", default=d.get("power_entity", ""))] = power_sel
+        fields[vol.Optional("power_threshold_w", default=d.get("power_threshold_w", 15))] = vol.Coerce(float)
+        fields[vol.Optional("energy_entity", default=d.get("energy_entity", ""))] = energy_sel
+        fields[vol.Optional("switch_entity", default=d.get("switch_entity", ""))] = switch_sel
+        return vol.Schema(fields)
     elif auth_type == "local_only":
         fields[vol.Required(CONF_HOST, default=d.get(CONF_HOST, ""))] = str
     elif auth_type == "local_or_token":
@@ -534,6 +566,14 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
             self.hass.config_entries.async_update_entry(self._reauth_entry, data=config)
             await self.hass.config_entries.async_reload(self._reauth_entry.entry_id)
             return self.async_abort(reason="reauth_successful")
+
+        if self._brand == "manual_power":
+            dev_name = str(config.get("device_name") or "Appareil manuel").strip()
+            p_ent = str(config.get("power_entity") or dev_name).strip().lower()
+            unique_id = f"manual_power_{p_ent}"
+            await self.async_set_unique_id(unique_id)
+            self._abort_if_unique_id_configured()
+            return self.async_create_entry(title=dev_name, data=config)
 
         account_or_host = _extract_account_or_host(config)
         unique_id = f"{self._brand}_{account_or_host}"

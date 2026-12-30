@@ -61,6 +61,8 @@ PLATFORMS: list[Platform] = [
     Platform.FAN,
     Platform.MEDIA_PLAYER,
 ]
+if hasattr(Platform, "LAWN_MOWER"):
+    PLATFORMS.append(Platform.LAWN_MOWER)
 
 
 def _get_domain_data(hass: HomeAssistant) -> dict[str, Any]:

@@ -38,6 +38,7 @@ def default_user_prefs() -> dict[str, Any]:
     return {
         "plug_links": {},
         "volume_caps": {},
+        "winter_devices": {},
         "notifications": {
             "enabled": False,
             "service": "",
@@ -57,6 +58,7 @@ def merge_user_prefs(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, A
     if isinstance(base, dict):
         merged["plug_links"] = dict(base.get("plug_links") or {})
         merged["volume_caps"] = dict(base.get("volume_caps") or {})
+        merged["winter_devices"] = dict(base.get("winter_devices") or {})
         merged["notifications"].update(base.get("notifications") or {})
         merged["eco_sensors"].update(base.get("eco_sensors") or {})
 
@@ -79,6 +81,13 @@ def merge_user_prefs(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, A
                 merged["volume_caps"].pop(str(uid), None)
             else:
                 merged["volume_caps"][str(uid)] = max(10, min(100, int(cap)))
+
+    if isinstance(patch.get("winter_devices"), dict):
+        for uid, enabled in patch["winter_devices"].items():
+            if enabled:
+                merged["winter_devices"][str(uid)] = True
+            else:
+                merged["winter_devices"].pop(str(uid), None)
 
     if isinstance(patch.get("notifications"), dict):
         n = patch["notifications"]

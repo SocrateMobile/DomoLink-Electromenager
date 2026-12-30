@@ -13,6 +13,7 @@ const BRAND_COLORS = {
   connectlife: "#00a0af",
   smartthings: "#1428a0",
   samsung_local: "#1428a0",
+  manual_power: "#10b981",
   lg_thinq: "#a50034",
   liebherr: "#1b365d",
   cookidoo: "#009a44",
@@ -136,6 +137,7 @@ const CATEGORY_LABELS = {
   refrigeration: "Froid & Cave à vin",
   coffee: "Café & Boissons",
   robot_vacuum: "Robots Aspirateurs",
+  lawn_mower: "Tondeuses Robots",
   air_treatment: "Traitement de l'air",
   tv: "TV & Écrans",
   projector: "Vidéoprojecteurs",
@@ -155,6 +157,7 @@ const STATE_META = {
   charging: { label: "En charge", color: "#4ade80", pulse: false },
   error: { label: "Erreur", color: "#f87171", pulse: true },
   offline: { label: "Hors ligne", color: "#64748b", pulse: false },
+  winter: { label: "❄️ En hivernage", color: "#38bdf8", pulse: false },
   idle: { label: "Prêt", color: "#94a3b8", pulse: false },
 };
 
@@ -1786,19 +1789,31 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     }
   }
 
+  _isWinterMode(app) {
+    const winterMap = (this._data && this._data.user_prefs && this._data.user_prefs.winter_devices) || {};
+    return Boolean(app && winterMap[app.uid]);
+  }
+
+  _effectiveStateInfo(app) {
+    if (this._isWinterMode(app)) return STATE_META.winter;
+    if (app && app.online === false && app.state !== "off") return STATE_META.offline;
+    return STATE_META[app.state] || STATE_META.idle;
+  }
+
   _renderCard(app) {
     const brandColor = BRAND_COLORS[app.brand] || "#38bdf8";
-    const stateInfo = STATE_META[app.state] || STATE_META.idle;
+    const isWinter = this._isWinterMode(app);
+    const stateInfo = this._effectiveStateInfo(app);
     const conn = CONNECTION_LABELS[app.connection_mode] || CONNECTION_LABELS.cloud_rest;
-    const isRunningOrDelayed = ACTIVE_STATES.has(app.state);
+    const isRunningOrDelayed = !isWinter && app.online !== false && ACTIVE_STATES.has(app.state);
     const countdownSec = app.state === "delayed" ? app.delay_start_seconds : app.remaining_seconds;
     const alertMessages = [];
-    if (app.alerts && app.alerts.length > 0) {
+    if (!isWinter && app.alerts && app.alerts.length > 0) {
       app.alerts.forEach((al) => {
         alertMessages.push(al.message || al.code || "Alerte active");
       });
     }
-    if (app.consumables && app.consumables.length > 0) {
+    if (!isWinter && app.consumables && app.consumables.length > 0) {
       app.consumables
         .filter((c) => c.remaining_pct <= 25)
         .forEach((c) => {
@@ -2080,7 +2095,8 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
   _renderModal(app) {
     const brandColor = BRAND_COLORS[app.brand] || "#38bdf8";
     const conn = CONNECTION_LABELS[app.connection_mode] || CONNECTION_LABELS.cloud_rest;
-    const stateInfo = STATE_META[app.state] || STATE_META.idle;
+    const isWinter = this._isWinterMode(app);
+    const stateInfo = this._effectiveStateInfo(app);
 
     return `
       <div class="modal-backdrop" id="modal-backdrop">
@@ -2098,6 +2114,7 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
               </div>
             </div>
             <div style="display:flex;gap:8px;align-items:center">
+              <button class="btn btn-sm ${isWinter ? "btn-primary" : ""}" id="modal-toggle-winter" data-uid="${esc(app.uid)}" title="Mettre l'appareil en hivernage (affiche En hivernage sans alerte ni erreur)">${isWinter ? "❄️ Hivernage actif" : "❄️ Mode hiver"}</button>
               <button class="btn btn-sm" id="modal-copy-diag" title="Copier le diagnostic JSON anonymisé pour le support">📋 Diagnostic</button>
               <button class="btn btn-sm" id="modal-close" aria-label="Fermer">✕</button>
             </div>
@@ -2829,7 +2846,26 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
           this.sendCommand(selectedApp, "start", { rooms: [btn.dataset.room] });
         });
       });
-      root.getElementById("modal-copy-diag")?.addEventListener("click", () => {
+      root.getElementById("modal-toggle-winter")?.addEventListener("click", async (ev) => {
+      const uid = ev.currentTarget.dataset.uid;
+      if (!uid || !this._hass) return;
+      const curMap = (this._data && this._data.user_prefs && this._data.user_prefs.winter_devices) || {};
+      const nextVal = !Boolean(curMap[uid]);
+      try {
+        const res = await this._hass.callWS({
+          type: "domolink_electromenager/save_prefs",
+          prefs: { winter_devices: { [uid]: nextVal } },
+        });
+        if (this._data && res && res.user_prefs) {
+          this._data.user_prefs = res.user_prefs;
+        }
+        this.showToast(nextVal ? "❄️ Mode hiver activé (En hivernage)" : "☀️ Mode hiver désactivé");
+        this.render();
+      } catch (err) {
+        this.showToast(`Erreur mode hiver : ${err?.message || err}`);
+      }
+    });
+    root.getElementById("modal-copy-diag")?.addEventListener("click", () => {
         this.copyDiagnostics(selectedApp);
       });
       root.getElementById("ctrl-vol-cap")?.addEventListener("change", (e) => {

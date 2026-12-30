@@ -333,11 +333,14 @@ class DreameAdapter(BaseApplianceAdapter):
         miot = self.parse_miot_properties(miot_list) if isinstance(miot_list, list) else {}
         status = raw.get("status") or {}
         model_str = str(raw.get("model") or "Dreame Robot")
-        category = (
-            ApplianceCategory.AIR_TREATMENT
-            if "airp" in model_str.lower()
-            else ApplianceCategory.ROBOT_VACUUM
-        )
+        model_low = model_str.lower()
+        is_mower = "mower" in model_low
+        if is_mower:
+            category = ApplianceCategory.LAWN_MOWER
+        elif "airp" in model_low:
+            category = ApplianceCategory.AIR_TREATMENT
+        else:
+            category = ApplianceCategory.ROBOT_VACUUM
 
         state_code = miot.get("state_code", status.get("state_code"))
         if isinstance(state_code, int) and state_code in DREAME_STATE_MAP:
@@ -361,41 +364,34 @@ class DreameAdapter(BaseApplianceAdapter):
             "wash_water_temp": miot.get("wash_water_temp", status.get("wash_water_temp")),
         }
 
-        consumables: list[ConsumableItem] = [
-            self.build_consumable(
-                "main_brush",
-                "Brosse principale",
-                int(miot.get("main_brush_pct", status.get("main_brush_pct", 100))),
-                True,
-            ),
-            self.build_consumable(
-                "side_brush",
-                "Brosse latérale",
-                int(miot.get("side_brush_pct", status.get("side_brush_pct", 100))),
-                True,
-            ),
-            self.build_consumable(
-                "filter",
-                "Filtre poussière",
-                int(miot.get("filter_pct", status.get("filter_pct", 100))),
-                True,
-            ),
-            self.build_consumable(
-                "mop_pad",
-                "Serpillière",
-                int(miot.get("mop_pad_pct", status.get("mop_pad_pct", 100))),
-                True,
-            ),
-        ]
-        for opt_k, c_key, c_label in (
-            ("sensor_pct", "sensor", "Capteurs"),
-            ("silver_ion_pct", "silver_ion", "Module ions d'argent"),
-            ("detergent_pct", "detergent", "Détergent"),
-            ("dust_bag_pct", "dust_bag", "Sac à poussière"),
-        ):
-            val = miot.get(opt_k, status.get(opt_k))
-            if val is not None:
-                consumables.append(self.build_consumable(c_key, c_label, int(val), True))
+        consumables: list[ConsumableItem] = []
+        if is_mower:
+            # Only show consumables actually reported by the mower (blades, brush, sensors, maintenance)
+            for opt_k, c_key, c_label in (
+                ("blade_pct", "blades", "Lames de coupe"),
+                ("blades_pct", "blades", "Lames de coupe"),
+                ("main_brush_pct", "main_brush", "Brosse"),
+                ("sensor_pct", "sensor", "Capteurs"),
+                ("maintenance_pct", "maintenance", "Maintenance"),
+            ):
+                val = miot.get(opt_k, status.get(opt_k))
+                if val is not None and not any(c.key == c_key for c in consumables):
+                    consumables.append(self.build_consumable(c_key, c_label, int(val), True))
+        else:
+            # Only include vacuum consumables when actually reported (or when vacuum is online with MIoT data)
+            for opt_k, c_key, c_label in (
+                ("main_brush_pct", "main_brush", "Brosse principale"),
+                ("side_brush_pct", "side_brush", "Brosse latérale"),
+                ("filter_pct", "filter", "Filtre poussière"),
+                ("mop_pad_pct", "mop_pad", "Serpillière"),
+                ("sensor_pct", "sensor", "Capteurs"),
+                ("silver_ion_pct", "silver_ion", "Module ions d'argent"),
+                ("detergent_pct", "detergent", "Détergent"),
+                ("dust_bag_pct", "dust_bag", "Sac à poussière"),
+            ):
+                val = miot.get(opt_k, status.get(opt_k))
+                if val is not None:
+                    consumables.append(self.build_consumable(c_key, c_label, int(val), True))
 
         alerts: list[ApplianceAlert] = []
         error_code = miot.get("error_code", status.get("error_code", 0))
@@ -428,14 +424,16 @@ class DreameAdapter(BaseApplianceAdapter):
             connection_mode="local" if self._is_local else "cloud_rest",
             online=bool(raw.get("online", True)),
             state=state,
-            program_name=suction_label,
+            program_name=None if is_mower else suction_label,
             program_phase=program_phase,
             elapsed_seconds=int(clean_time_min) * 60 if clean_time_min is not None else None,
             supports_start_pause=True,
             supports_stop=True,
             child_lock=bool(child_lock_raw) if child_lock_raw is not None else None,
-            supported_programs=list(SUCTION_LEVELS.values()),
-            supported_options={
+            supported_programs=[] if is_mower else list(SUCTION_LEVELS.values()),
+            supported_options={}
+            if is_mower
+            else {
                 "suction": list(SUCTION_LEVELS.values()),
                 "water_level": list(WATER_LEVELS.values()),
                 "cleaning_mode": list(CLEANING_MODES.values()),
@@ -443,22 +441,31 @@ class DreameAdapter(BaseApplianceAdapter):
             },
             consumables=consumables,
             alerts=alerts,
-            extra={
-                "battery": bat,
-                "battery_pct": bat,
-                "cleaned_area_m2": cleaned_area,
-                "rooms": rooms,
-                "suction": suction_label,
-                "suction_level": suction_label,
-                "water_level": water_label,
-                "cleaning_mode": clean_mode_label,
-                "mop_extend": bool(miot.get("mop_extend", status.get("mop_extend", False))),
-                "clean_genius": miot.get("clean_genius", status.get("clean_genius")),
-                "supports_auto_empty": True,
-                "supports_mop_wash": True,
-                "supports_mop_dry": True,
-                "dock": dock,
-            },
+            extra=(
+                {
+                    "battery": bat,
+                    "battery_pct": bat,
+                    "cleaned_area_m2": cleaned_area,
+                    "rooms": rooms,
+                }
+                if is_mower
+                else {
+                    "battery": bat,
+                    "battery_pct": bat,
+                    "cleaned_area_m2": cleaned_area,
+                    "rooms": rooms,
+                    "suction": suction_label,
+                    "suction_level": suction_label,
+                    "water_level": water_label,
+                    "cleaning_mode": clean_mode_label,
+                    "mop_extend": bool(miot.get("mop_extend", status.get("mop_extend", False))),
+                    "clean_genius": miot.get("clean_genius", status.get("clean_genius")),
+                    "supports_auto_empty": True,
+                    "supports_mop_wash": True,
+                    "supports_mop_dry": True,
+                    "dock": dock,
+                }
+            ),
         )
 
     async def async_execute_command(

@@ -15,6 +15,7 @@ class ApplianceCategory(StrEnum):
     REFRIGERATION = "refrigeration"
     COFFEE = "coffee"
     ROBOT_VACUUM = "robot_vacuum"
+    LAWN_MOWER = "lawn_mower"
     AIR_TREATMENT = "air_treatment"
     TV = "tv"
     PROJECTOR = "projector"
@@ -40,6 +41,7 @@ CATEGORY_LABELS_FR: dict[str, str] = {
     ApplianceCategory.REFRIGERATION: "Froid & Cave à vin",
     ApplianceCategory.COFFEE: "Café & Boissons",
     ApplianceCategory.ROBOT_VACUUM: "Robots Aspirateurs",
+    ApplianceCategory.LAWN_MOWER: "Tondeuses Robots",
     ApplianceCategory.AIR_TREATMENT: "Traitement de l'air",
     ApplianceCategory.TV: "TV & Écrans",
     ApplianceCategory.PROJECTOR: "Vidéoprojecteurs",

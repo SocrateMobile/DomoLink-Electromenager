@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "domolink_electromenager"
 NAME = "DomoLink Électroménager"
-VERSION = "1.9.3"
+VERSION = "1.10.0"
 
 PANEL_URL_PATH = "domolink-electromenager"
 PANEL_TITLE = "Électroménager"
@@ -132,6 +132,16 @@ BRANDS: dict[str, dict[str, object]] = {
         "group": "white_goods",
         "auth_url": "https://github.com/mbillow/localthings",
         "auth_hint": "100 % local et gratuit (sans cloud ni PAT 24 h) : reprend automatiquement vos appareils Samsung (lave-linge, sèche-linge, frigo, four…) configurés dans l'intégration Home Assistant LocalThings. Cliquez simplement sur Valider.",
+    },
+    "manual_power": {
+        "name": "Appareil manuel (Capteur de puissance HA)",
+        "short": "Manuel",
+        "color": "#10b981",
+        "auth": "manual_power",
+        "supports_local": True,
+        "group": "white_goods",
+        "auth_url": "https://github.com/SocrateMobile/DomoLink-Electromenager",
+        "auth_hint": "Ajoutez n'importe quel appareil non connecté (plaque à induction, vieux lave-linge, pompe, four…) en le reliant à un capteur de puissance (W) Home Assistant : DomoLink déduit automatiquement En marche / Arrêté / Terminé.",
     },
     "lg_thinq": {
         "name": "LG ThinQ",
