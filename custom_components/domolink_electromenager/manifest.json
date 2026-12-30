@@ -1,10 +1,10 @@
 {
   "domain": "domolink_electromenager",
   "name": "DomoLink Électroménager",
+  "after_dependencies": ["localthings", "mqtt", "zha"],
   "codeowners": ["@SocrateMobile"],
   "config_flow": true,
   "dependencies": ["frontend", "http"],
-  "after_dependencies": ["localthings", "mqtt", "zha"],
   "documentation": "https://github.com/SocrateMobile/DomoLink-Electromenager",
   "integration_type": "hub",
   "iot_class": "cloud_push",
