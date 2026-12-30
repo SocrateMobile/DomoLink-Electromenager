@@ -15,6 +15,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .adapters.base import AdapterAuthError, AdapterConnectionError, BaseApplianceAdapter
 from .const import (
+    BRANDS,
     CMD_SET_VOLUME,
     CMD_VOLUME_DOWN,
     CMD_VOLUME_UP,
