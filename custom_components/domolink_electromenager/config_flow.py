@@ -125,6 +125,9 @@ def _build_auth_schema(brand: str, defaults: dict[str, Any] | None = None) -> vo
         if supports_local:
             fields[vol.Optional(CONF_USE_LOCAL, default=d.get(CONF_USE_LOCAL, False))] = bool
             fields[vol.Optional(CONF_HOST, default=d.get(CONF_HOST, ""))] = str
+    elif auth_type == "ha_bridge":
+        # Zero credentials required — bridges directly to an existing local HA integration
+        return vol.Schema({})
     elif auth_type == "local_only":
         fields[vol.Required(CONF_HOST, default=d.get(CONF_HOST, ""))] = str
     elif auth_type == "local_or_token":
@@ -370,6 +373,7 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
 
             session = async_get_clientsession(self.hass)
             adapter = create_adapter(self._brand, session, config, "config_flow")
+            adapter.hass = self.hass
 
             # Home Connect OAuth2 Device Flow when client_id is provided without token/refresh_token
             if (
@@ -551,6 +555,7 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
             config = dict(draft["config"])
             session = async_get_clientsession(self.hass)
             adapter = create_adapter(self._brand, session, config, "config_flow")
+            adapter.hass = self.hass
             try:
                 updated = await adapter.async_complete_device_flow(
                     str(config.get(CONF_CLIENT_ID) or ""),

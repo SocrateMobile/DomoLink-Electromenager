@@ -12,6 +12,7 @@ const BRAND_COLORS = {
   electrolux: "#011e41",
   connectlife: "#00a0af",
   smartthings: "#1428a0",
+  samsung_local: "#1428a0",
   lg_thinq: "#a50034",
   liebherr: "#1b365d",
   cookidoo: "#009a44",
@@ -372,9 +373,26 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     this._initialized = false;
     this._pendingRender = false;
     this._lastModalKey = null;
+    try {
+      this._themePref = localStorage.getItem("domolink_electro_theme") || "auto";
+    } catch (_e) {
+      this._themePref = "auto";
+    }
+  }
+
+  _applyTheme() {
+    const isLight =
+      this._themePref === "light" ||
+      (this._themePref === "auto" &&
+        this._hass &&
+        this._hass.themes &&
+        this._hass.themes.darkMode === false);
+    this.setAttribute("data-theme", isLight ? "light" : "dark");
   }
 
   set hass(hass) {
+    this._hass = hass;
+    this._applyTheme();
     const firstSet = !this._hass && Boolean(hass);
     this._hass = hass;
     if (firstSet && !this._initialized) {
@@ -823,6 +841,52 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
           color: #f1f5f9;
           font-family: var(--paper-font-body1_-_font-family, "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
           box-sizing: border-box;
+        }
+        :host([data-theme="light"]) {
+          background: radial-gradient(circle at 12% 0%, rgba(56, 189, 248, 0.14), transparent 36%),
+                      radial-gradient(circle at 88% 8%, rgba(168, 85, 247, 0.10), transparent 34%),
+                      #f1f5f9;
+          color: #0f172a;
+        }
+        :host([data-theme="light"]) .title-block h1 {
+          background: linear-gradient(135deg, #0f172a 0%, #2563eb 100%);
+          -webkit-background-clip: text;
+          -webkit-text-fill-color: transparent;
+        }
+        :host([data-theme="light"]) .subtitle,
+        :host([data-theme="light"]) .kpi-label,
+        :host([data-theme="light"]) .kpi-sub,
+        :host([data-theme="light"]) .card-meta,
+        :host([data-theme="light"]) .card-sub {
+          color: #475569;
+        }
+        :host([data-theme="light"]) .kpi-card,
+        :host([data-theme="light"]) .card,
+        :host([data-theme="light"]) .appliance-card,
+        :host([data-theme="light"]) .modal-card,
+        :host([data-theme="light"]) .filter-bar,
+        :host([data-theme="light"]) .group-section {
+          background: rgba(255, 255, 255, 0.94);
+          border-color: rgba(15, 23, 42, 0.10);
+          color: #0f172a;
+          box-shadow: 0 2px 12px rgba(15, 23, 42, 0.05);
+        }
+        :host([data-theme="light"]) .kpi-value,
+        :host([data-theme="light"]) .card-title,
+        :host([data-theme="light"]) .appliance-name {
+          color: #0f172a;
+        }
+        :host([data-theme="light"]) .btn,
+        :host([data-theme="light"]) select,
+        :host([data-theme="light"]) input {
+          background: #ffffff;
+          color: #0f172a;
+          border-color: rgba(15, 23, 42, 0.16);
+        }
+        :host([data-theme="light"]) .btn-primary {
+          background: #2563eb;
+          color: #ffffff;
+          border-color: #2563eb;
         }
         * { box-sizing: border-box; }
 
@@ -1561,6 +1625,9 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
             </div>
           </div>
           <div class="header-actions">
+            <button class="btn" id="btn-theme" title="Changer le thème du panneau (Auto / Clair / Sombre)">
+              ${this._themePref === "light" ? "☀️ Clair" : this._themePref === "dark" ? "🌙 Sombre" : "🌓 Auto"}
+            </button>
             <button class="btn" id="btn-scan" title="Scanner le réseau local et ajouter un hub">
               <span class="${this._scanning ? "spin" : ""}">🔍</span> Scanner
             </button>
@@ -2501,6 +2568,14 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     const appliances = this._data?.appliances || [];
     const byUid = new Map(appliances.map((a) => [a.uid, a]));
 
+    root.getElementById("btn-theme")?.addEventListener("click", () => {
+      const order = ["auto", "light", "dark"];
+      const cur = this._themePref || "auto";
+      this._themePref = order[(order.indexOf(cur) + 1) % order.length];
+      try { localStorage.setItem("domolink_electro_theme", this._themePref); } catch (_e) {}
+      this._applyTheme();
+      this.render();
+    });
     root.getElementById("btn-refresh")?.addEventListener("click", () => this.fetchDashboard());
     root.getElementById("btn-scan")?.addEventListener("click", () => this.openNetworkScan());
     root.getElementById("btn-settings")?.addEventListener("click", () => {

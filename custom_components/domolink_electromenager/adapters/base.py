@@ -33,6 +33,7 @@ class BaseApplianceAdapter(ABC):
         self.session = session
         self.config = dict(config)
         self.entry_id = entry_id
+        self.hass: Any = None
 
     @abstractmethod
     async def async_authenticate(self) -> dict[str, Any] | None:

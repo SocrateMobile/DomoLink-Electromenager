@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "domolink_electromenager"
 NAME = "DomoLink Électroménager"
-VERSION = "1.8.4"
+VERSION = "1.9.0"
 
 PANEL_URL_PATH = "domolink-electromenager"
 PANEL_TITLE = "Électroménager"
@@ -114,14 +114,24 @@ BRANDS: dict[str, dict[str, object]] = {
         "auth_hint": "Utilisez vos identifiants (email + mot de passe) de l'application mobile ConnectLife.",
     },
     "smartthings": {
-        "name": "Samsung SmartThings",
+        "name": "Samsung SmartThings (Cloud — PAT 24 h)",
         "short": "Samsung",
         "color": "#1428a0",
         "auth": "oauth_token",
         "supports_local": True,
         "group": "white_goods",
         "auth_url": "https://account.smartthings.com/tokens",
-        "auth_hint": "Générez un Personal Access Token (PAT) sur account.smartthings.com/tokens avec les droits appareils.",
+        "auth_hint": "⚠️ Attention : les jetons personnels (PAT) SmartThings expirent après 24 heures, et un abonnement Samsung est requis pour un accès Cloud/OAuth durable. Pour un pilotage gratuit, illimité et 100 % local, utilisez plutôt « Samsung Local (LocalThings) ».",
+    },
+    "samsung_local": {
+        "name": "Samsung Local (via LocalThings — 100 % local & gratuit)",
+        "short": "Samsung Local",
+        "color": "#1428a0",
+        "auth": "ha_bridge",
+        "supports_local": True,
+        "group": "white_goods",
+        "auth_url": "https://github.com/mbillow/localthings",
+        "auth_hint": "100 % local et gratuit (sans cloud ni PAT 24 h) : reprend automatiquement vos appareils Samsung (lave-linge, sèche-linge, frigo, four…) configurés dans l'intégration Home Assistant LocalThings. Cliquez simplement sur Valider.",
     },
     "lg_thinq": {
         "name": "LG ThinQ",

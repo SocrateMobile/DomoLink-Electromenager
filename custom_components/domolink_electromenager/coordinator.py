@@ -88,6 +88,7 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
                 dict(entry.data),
                 entry.entry_id,
             )
+        self.adapter.hass = hass
         self._prev_states: dict[str, str] = {}
         self._prev_alerts: dict[str, set[str]] = {}
         self._started_empty: bool = False
