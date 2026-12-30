@@ -157,6 +157,7 @@ const STATE_META = {
   charging: { label: "En charge", color: "#4ade80", pulse: false },
   error: { label: "Erreur", color: "#f87171", pulse: true },
   offline: { label: "Hors ligne", color: "#64748b", pulse: false },
+  off: { label: "Éteint", color: "#64748b", pulse: false },
   winter: { label: "❄️ En hivernage", color: "#38bdf8", pulse: false },
   idle: { label: "Prêt", color: "#94a3b8", pulse: false },
 };
@@ -1797,6 +1798,16 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
   _effectiveStateInfo(app) {
     if (this._isWinterMode(app)) return STATE_META.winter;
     if (app && app.online === false && app.state !== "off") return STATE_META.offline;
+    if (app && app.state === "off") return STATE_META.off;
+    if (
+      app &&
+      app.is_on === false &&
+      !ACTIVE_STATES.has(app.state) &&
+      app.state !== "paused" &&
+      app.state !== "error"
+    ) {
+      return STATE_META.off;
+    }
     return STATE_META[app.state] || STATE_META.idle;
   }
 

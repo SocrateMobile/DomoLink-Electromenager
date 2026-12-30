@@ -26,9 +26,12 @@ COLD_STORAGE_KEY = f"{DOMAIN}_cold_history"
 
 SAMPLE_MIN_INTERVAL_S = 600  # 1 point every 10 minutes max per zone
 RETENTION_SECONDS = 7 * 86400  # 7 days rolling window
-SHORT_WINDOW_S = 2 * 3600  # 2 hours for rapid anomaly detection
+SHORT_WINDOW_S = 2 * 3600  # 2 hours display window
+RECENT_AVG_WINDOW_S = 3600  # 60 minutes rolling average (filters defrost spikes & compressor cycles)
+BASELINE_SHORT_WINDOW_S = 6 * 3600  # 1h..6h prior baseline for short-term comparison
 RECENT_LONG_WINDOW_S = 24 * 3600  # Last 24h average
-RAPID_DELTA_THRESHOLD = 3.0  # °C within 2h
+RAPID_DELTA_THRESHOLD = 3.5  # °C rolling-average shift
+RAPID_DROP_THRESHOLD = 4.0  # °C rolling-average drop (fridges only)
 LONG_DRIFT_THRESHOLD = 2.0  # °C sustained shift vs baseline or target
 
 
@@ -160,32 +163,89 @@ class ColdChainMonitor:
                 pts.append([round(now), round(temp, 2)])
                 self._dirty = True
 
-            # 1. Short-term (2h) analysis
+            # 1. Short-term (rolling 60-min average vs prior 1h-4h baseline)
+            # Filters normal compressor hysteresis (-18°C..-23°C) and brief defrost spikes (-6°C).
             short_pts = [p for p in pts if p[0] >= now - SHORT_WINDOW_S]
+            recent_pts = [p for p in pts if p[0] >= now - RECENT_AVG_WINDOW_S]
+            earlier_pts = [
+                p
+                for p in pts
+                if (now - BASELINE_SHORT_WINDOW_S) <= p[0] < (now - RECENT_AVG_WINDOW_S)
+            ]
+
             delta_2h: float | None = None
-            if len(short_pts) >= 2:
+            recent_avg: float | None = None
+            earlier_avg: float | None = None
+            if recent_pts and earlier_pts:
+                recent_avg = sum(p[1] for p in recent_pts) / len(recent_pts)
+                earlier_avg = sum(p[1] for p in earlier_pts) / len(earlier_pts)
+                delta_2h = round(recent_avg - earlier_avg, 1)
+            elif len(short_pts) >= 2:
                 delta_2h = round(short_pts[-1][1] - short_pts[0][1], 1)
 
             zone_status = "ok"
             slug = zname.lower().replace(" ", "_").replace("é", "e")
+            is_freezer = (
+                (target is not None and target <= -5.0)
+                or "cong" in slug
+                or "freez" in slug
+            )
 
-            if delta_2h is not None and delta_2h >= RAPID_DELTA_THRESHOLD:
-                zone_status = "critical"
-                overall_status = "critical"
-                alerts.append(
-                    ApplianceAlert(
-                        code=f"cold_rapid_warming_{slug}",
-                        severity="critical",
-                        message=(
-                            f"{zname} : perte de froid rapide (+{delta_2h}°C en 2h, "
-                            f"actuellement {temp}°C) — vérifiez la porte ou le compresseur."
-                        ),
+            # Sustained warming check: require >= 3 samples spanning >= 30 min in recent window
+            # and >= 2 samples in prior baseline so transient defrost peaks never alert.
+            recent_span_s = (
+                (recent_pts[-1][0] - recent_pts[0][0]) if len(recent_pts) >= 2 else 0.0
+            )
+            has_sustained_window = (
+                recent_avg is not None
+                and earlier_avg is not None
+                and len(recent_pts) >= 3
+                and len(earlier_pts) >= 2
+                and recent_span_s >= 1800
+            )
+            last_3_vals = [p[1] for p in recent_pts[-3:]] if len(recent_pts) >= 3 else []
+
+            if has_sustained_window and delta_2h is not None and delta_2h >= RAPID_DELTA_THRESHOLD:
+                # Verify temperature is genuinely above target (or sustained well above baseline)
+                if target is not None:
+                    warm_margin = 5.0 if is_freezer else 3.5
+                    floor_margin = 3.0 if is_freezer else 2.0
+                    is_real_warming = (
+                        recent_avg >= target + warm_margin
+                        and min(last_3_vals) >= target + floor_margin
                     )
-                )
+                    is_critical = recent_avg >= target + (8.0 if is_freezer else 6.0)
+                else:
+                    is_real_warming = (
+                        delta_2h >= 4.0
+                        and (min(last_3_vals) - earlier_avg) >= 3.0
+                    )
+                    is_critical = delta_2h >= 6.0
+
+                if is_real_warming:
+                    sev = "critical" if is_critical else "warning"
+                    zone_status = sev
+                    if sev == "critical" or overall_status == "ok":
+                        overall_status = sev
+                    alerts.append(
+                        ApplianceAlert(
+                            code=f"cold_rapid_warming_{slug}",
+                            severity=sev,
+                            message=(
+                                f"{zname} : perte de froid prolongée (+{delta_2h}°C sur moy. 1h, "
+                                f"moy. {round(recent_avg, 1)}°C"
+                                + (f" vs cible {target}°C" if target is not None else "")
+                                + ") — vérifiez la porte ou le compresseur."
+                            ),
+                        )
+                    )
             elif (
-                delta_2h is not None
-                and delta_2h <= -RAPID_DELTA_THRESHOLD
+                has_sustained_window
+                and not is_freezer
                 and not super_active
+                and delta_2h is not None
+                and delta_2h <= -RAPID_DROP_THRESHOLD
+                and (max(last_3_vals) - earlier_avg) <= -3.0
             ):
                 zone_status = "warning"
                 if overall_status == "ok":
@@ -195,7 +255,7 @@ class ColdChainMonitor:
                         code=f"cold_rapid_drop_{slug}",
                         severity="warning",
                         message=(
-                            f"{zname} : chute brutale de température ({delta_2h}°C en 2h, "
+                            f"{zname} : chute prolongée de température ({delta_2h}°C sur moy. 1h, "
                             f"actuellement {temp}°C) — risque de gel / sonde bloquée."
                         ),
                     )

@@ -257,22 +257,45 @@ def test_cold_chain_rapid_and_long_term_drift_detection() -> None:
         assert alerts == []
         assert health["status"] == "ok"
 
-    # 2. Rapid warming (+4.0°C in 1h: 4.0 -> 8.0°C) triggers critical alert
-    ts_warm = t0 + 36 * 7200
-    alerts_warm, health_warm = monitor.record_and_analyze(_make_fridge(8.0), now_ts=ts_warm)
+    # 2. Sustained rapid warming (4.0 -> 10.5°C sustained over 45 min) triggers critical alert
+    base_warm = t0 + 36 * 7200
+    for step_idx, t_val in enumerate((9.5, 10.2, 10.5, 10.8)):
+        alerts_warm, health_warm = monitor.record_and_analyze(
+            _make_fridge(t_val), now_ts=base_warm + step_idx * 900
+        )
     assert any(a.code.startswith("cold_rapid_warming_") and a.severity == "critical" for a in alerts_warm)
     assert health_warm["status"] == "critical"
 
-    # 3. Rapid drop (-3.5°C in 1h: 4.5 -> 1.0°C) triggers warning when Super Cool is OFF
+    # 2b. Normal freezer compressor cycling (-18..-23°C) + brief defrost spike (-6°C) produces ZERO false alerts
+    mon_freezer = ColdChainMonitor()
+    cycle_temps = [-19.0, -21.0, -23.0, -20.5, -18.2, -19.5, -22.5, -18.0, -6.0, -14.0, -19.0, -22.0]
+    for idx, f_temp in enumerate(cycle_temps):
+        al_f, _ = mon_freezer.record_and_analyze(
+            _make_fridge(4.0, freezer_temp=f_temp), now_ts=t0 + idx * 1200
+        )
+        assert al_f == [], f"Unexpected false freezer alert at idx={idx} ({f_temp}°C): {al_f}"
+
+    # 3. Sustained rapid drop (-4.5°C over 45 min: 5.0 -> 0.5°C) triggers warning when Super Cool is OFF
     mon_drop = ColdChainMonitor()
-    mon_drop.record_and_analyze(_make_fridge(4.5), now_ts=t0)
-    alerts_drop, _ = mon_drop.record_and_analyze(_make_fridge(1.0, super_cool=False), now_ts=t0 + 1800)
+    for idx in range(4):
+        mon_drop.record_and_analyze(_make_fridge(5.0), now_ts=t0 + idx * 1800)
+    base_drop = t0 + 4 * 1800
+    alerts_drop: list[ApplianceAlert] = []
+    for idx, d_temp in enumerate((1.0, 0.5, 0.4, 0.3)):
+        alerts_drop, _ = mon_drop.record_and_analyze(
+            _make_fridge(d_temp, super_cool=False), now_ts=base_drop + idx * 900
+        )
     assert any(a.code.startswith("cold_rapid_drop_") for a in alerts_drop)
 
     # 4. Same rapid drop is suppressed when Super Cool is ON
     mon_super = ColdChainMonitor()
-    mon_super.record_and_analyze(_make_fridge(4.5, super_cool=True), now_ts=t0)
-    alerts_super, _ = mon_super.record_and_analyze(_make_fridge(1.0, super_cool=True), now_ts=t0 + 1800)
+    for idx in range(4):
+        mon_super.record_and_analyze(_make_fridge(5.0, super_cool=True), now_ts=t0 + idx * 1800)
+    alerts_super: list[ApplianceAlert] = []
+    for idx, d_temp in enumerate((1.0, 0.5, 0.4, 0.3)):
+        alerts_super, _ = mon_super.record_and_analyze(
+            _make_fridge(d_temp, super_cool=True), now_ts=base_drop + idx * 900
+        )
     assert alerts_super == []
 
     # 5. Long-term progressive warming (3 days at 4.0°C, then last 24h drifting slowly to 6.5°C)
@@ -283,7 +306,7 @@ def test_cold_chain_rapid_and_long_term_drift_detection() -> None:
     last_alerts: list[ApplianceAlert] = []
     last_health: dict[str, Any] = {}
     for j in range(12):
-        # Gradual drift (+0.2°C per 2h -> never triggers 2h rapid alert, but avg 24h shifts by +2.5°C)
+        # Gradual drift (+0.2°C per 2h -> never triggers rapid alert, but avg 24h shifts by +2.5°C)
         temp = 5.5 + (j * 0.2)
         last_alerts, last_health = mon_long.record_and_analyze(
             _make_fridge(round(temp, 1)), now_ts=base_end + (j + 1) * 7200

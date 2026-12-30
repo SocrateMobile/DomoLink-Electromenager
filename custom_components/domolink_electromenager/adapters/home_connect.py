@@ -594,6 +594,8 @@ class HomeConnectAdapter(BaseApplianceAdapter):
             is_on = True
         elif power_raw in ("off", "standby"):
             is_on = False
+            if state in ("idle", "unknown", ""):
+                state = "off"
 
         child_lock = settings_map.get("BSH.Common.Setting.ChildLock")
         prog_key = prog_source.get("key")

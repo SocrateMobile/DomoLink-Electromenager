@@ -432,26 +432,54 @@ def test_dreame_miot_normalization_and_commands() -> None:
                         "model": "dreame.vacuum.r2394",
                         "customName": "L20 Ultra",
                         "rooms": [{"id": 1, "name": "Salon"}],
-                        "properties": [
-                            {"siid": 2, "piid": 1, "value": 1},
-                            {"siid": 2, "piid": 2, "value": 0},
-                            {"siid": 3, "piid": 1, "value": 85},
-                            {"siid": 4, "piid": 4, "value": 2},
-                            {"siid": 4, "piid": 5, "value": 3},
-                            {"siid": 4, "piid": 22, "value": True},
-                            {"siid": 9, "piid": 1, "value": 70},
-                            {"siid": 10, "piid": 1, "value": 60},
-                            {"siid": 11, "piid": 1, "value": 50},
-                            {"siid": 18, "piid": 1, "value": 90},
-                        ],
                     }
                 ]
             }
         }
     }
-    session = _make_session(
-        [_FakeResponse(200, devices_resp), _FakeResponse(200, {})]
-    )
+    props_resp_1 = {
+        "data": {
+            "result": [
+                {"siid": 2, "piid": 1, "code": 0, "value": 1},
+                {"siid": 2, "piid": 2, "code": 0, "value": 0},
+                {"siid": 3, "piid": 1, "code": 0, "value": 85},
+                {"siid": 4, "piid": 4, "code": 0, "value": 2},
+                {"siid": 4, "piid": 5, "code": 0, "value": 3},
+                {"siid": 4, "piid": 22, "code": 0, "value": True},
+                {"siid": 4, "piid": 23, "code": 0, "value": 2},
+                {"siid": 4, "piid": 27, "code": 0, "value": True},
+                {"siid": 9, "piid": 2, "code": 0, "value": 77},
+                {"siid": 10, "piid": 2, "code": 0, "value": 66},
+            ]
+        }
+    }
+    props_resp_2 = {
+        "data": {
+            "result": [
+                {"siid": 11, "piid": 1, "code": 0, "value": 89},
+                {"siid": 18, "piid": 1, "code": 0, "value": 86},
+                {"siid": 19, "piid": 2, "code": 0, "value": 92},
+            ]
+        }
+    }
+    sent_payloads: list[dict[str, Any]] = []
+    responses = [
+        _FakeResponse(200, devices_resp),
+        _FakeResponse(200, props_resp_1),
+        _FakeResponse(200, props_resp_2),
+        _FakeResponse(200, {}),
+    ]
+
+    session = MagicMock()
+
+    def _next(*args: Any, **kwargs: Any) -> _FakeResponse:
+        if kwargs.get("json") is not None:
+            sent_payloads.append(kwargs["json"])
+        if len(responses) > 1:
+            return responses.pop(0)
+        return responses[0]
+
+    session.request = MagicMock(side_effect=_next)
     adapter = DreameAdapter(session, {"token": "dr_tok"}, "e5")
     assert adapter.brand_key == "dreame"
     assert adapter.supports_local is True
@@ -461,11 +489,46 @@ def test_dreame_miot_normalization_and_commands() -> None:
         assert len(devs) == 1
         d = devs[0]
         assert d.state == "running"
+        assert d.extra["battery"] == 85
         assert d.extra["suction_level"] == "Strong"
         assert d.extra["water_level"] == "High"
+        assert d.extra["cleaning_mode"] == "Sweep & Mop"
+        assert d.child_lock is True
         assert d.extra["dock"]["auto_empty"] is True
-        assert len(d.consumables) == 4
+        consumable_map = {c.key: c.remaining_pct for c in d.consumables}
+        assert consumable_map == {
+            "main_brush": 77,
+            "side_brush": 66,
+            "filter": 89,
+            "mop_pad": 86,
+            "silver_ion": 92,
+        }
+
+        # Verify corrected dock actions (never siid 4/aiid 1!)
+        await adapter.async_execute_command("dr_1", CMD_DOCK_EMPTY)
+        assert sent_payloads[-1]["params"] == {"siid": 15, "aiid": 1, "in": []}
+
         await adapter.async_execute_command("dr_1", CMD_DOCK_WASH_MOP)
+        assert sent_payloads[-1]["params"] == {"siid": 4, "aiid": 4, "in": [{"piid": 10, "value": "2,1"}]}
+
+        await adapter.async_execute_command("dr_1", CMD_DOCK_DRY_MOP)
+        assert sent_payloads[-1]["params"] == {"siid": 4, "aiid": 4, "in": [{"piid": 10, "value": "3,1"}]}
+
+        # Verify CMD_SET_PROGRAM sets suction (siid 4 / piid 4), not empty room clean
+        await adapter.async_execute_command("dr_1", CMD_SET_PROGRAM, {"program": "Turbo"})
+        assert sent_payloads[-1]["method"] == "set_properties"
+        assert sent_payloads[-1]["params"] == [{"siid": 4, "piid": 4, "value": 3}]
+
+        # Verify cleaning_mode (4/23) and child_lock (4/27)
+        await adapter.async_execute_command(
+            "dr_1", CMD_SET_OPTION, {"option": "cleaning_mode", "value": "Mop"}
+        )
+        assert sent_payloads[-1]["params"] == [{"siid": 4, "piid": 23, "value": 1}]
+
+        from custom_components.domolink_electromenager.const import CMD_SET_CHILD_LOCK
+
+        await adapter.async_execute_command("dr_1", CMD_SET_CHILD_LOCK, {"enabled": False})
+        assert sent_payloads[-1]["params"] == [{"siid": 4, "piid": 27, "value": False}]
 
     asyncio.run(_run())
 

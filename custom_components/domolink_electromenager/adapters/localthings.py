@@ -617,3 +617,51 @@ class LocalThingsAdapter(BaseApplianceAdapter):
                     "select", "select_option", {"entity_id": eid, "option": str(opt_val)}, blocking=True
                 )
                 return
+            raise AdapterConnectionError(
+                f"Option '{opt_key}' non modifiable sur cet appareil LocalThings."
+            )
+        if command == "set_temperature":
+            eid = controls.get("option:temperature")
+            raw_t = p.get("temperature")
+            if eid and raw_t is not None:
+                st = self.hass.states.get(eid)
+                opts = list((st.attributes or {}).get("options") or []) if st else []
+                target_str = str(raw_t)
+                matched = None
+                for o in opts:
+                    if str(o).strip().lower() == target_str.strip().lower():
+                        matched = str(o)
+                        break
+                if matched is None:
+                    # Match numeric temperature against labels like "40 °C", "40°C", "40"
+                    t_num = _safe_float(target_str)
+                    if t_num is not None:
+                        for o in opts:
+                            o_num = _safe_float(str(o))
+                            if o_num is not None and abs(o_num - t_num) < 0.5:
+                                matched = str(o)
+                                break
+                if matched is not None:
+                    await self.hass.services.async_call(
+                        "select", "select_option", {"entity_id": eid, "option": matched}, blocking=True
+                    )
+                    return
+                raise AdapterConnectionError(
+                    f"Température {raw_t}°C non disponible dans les options de l'appareil ({', '.join(opts) or 'aucune'})."
+                )
+            raise AdapterConnectionError(
+                "Le réglage direct de la température n'est pas disponible sur cet appareil LocalThings."
+            )
+        if command == "set_child_lock":
+            if "child_lock" in controls:
+                svc = "turn_on" if bool(p.get("enabled", True)) else "turn_off"
+                await self.hass.services.async_call(
+                    "switch", svc, {"entity_id": controls["child_lock"]}, blocking=True
+                )
+                return
+            raise AdapterConnectionError(
+                "La sécurité enfants est en lecture seule sur cet appareil LocalThings."
+            )
+        raise AdapterConnectionError(
+            f"Commande '{command}' non supportée sur cet appareil LocalThings."
+        )

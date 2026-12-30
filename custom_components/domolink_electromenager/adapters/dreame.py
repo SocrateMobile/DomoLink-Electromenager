@@ -54,12 +54,12 @@ MOVA_BASIC_AUTH = "Basic bW92YV9hcHA6VjdLb0NoTFc4dkhBQ3FHYg=="
 DREAME_USER_AGENT = "Dreame_Smarthome/2.1.9 (iPhone; iOS 18.4.1; Scale/3.00)"
 MOVA_USER_AGENT = "Mova_Smarthome/1.2.4 (iPhone; iOS 18.4.1; Scale/3.00)"
 
-# Standard MIoT siid/piid mapping for Dreame robots
+# Standard MIoT siid/piid mapping for Dreame robots (aligned with dreame-vacuum)
 MIOT_PROPS: dict[tuple[int, int], str] = {
     (2, 1): "state_code",
     (2, 2): "error_code",
     (3, 1): "battery",
-    (4, 1): "cleaning_mode",
+    (4, 1): "task_status",
     (4, 2): "cleaning_time_min",
     (4, 3): "cleaned_area_m2",
     (4, 4): "suction_level",
@@ -67,23 +67,47 @@ MIOT_PROPS: dict[tuple[int, int], str] = {
     (4, 12): "carpet_boost",
     (4, 21): "dock_state",
     (4, 22): "auto_empty",
-    (4, 23): "mop_wash",
+    (4, 23): "cleaning_mode",
     (4, 24): "hot_dry",
     (4, 25): "carpet_avoidance",
+    (4, 27): "child_lock",
     (4, 36): "clean_genius",
     (4, 46): "mop_extend",
     (4, 50): "wash_water_temp",
     (7, 1): "dnd_enabled",
-    (7, 4): "child_lock",
-    (9, 1): "main_brush_pct",
-    (10, 1): "side_brush_pct",
+    (9, 2): "main_brush_pct",
+    (10, 2): "side_brush_pct",
     (11, 1): "filter_pct",
     (16, 1): "sensor_pct",
     (18, 1): "mop_pad_pct",
-    (19, 1): "silver_ion_pct",
+    (19, 2): "silver_ion_pct",
     (20, 1): "detergent_pct",
     (21, 1): "dust_bag_pct",
 }
+
+_POLL_MIOT_KEYS: tuple[tuple[int, int], ...] = (
+    (2, 1),
+    (2, 2),
+    (3, 1),
+    (4, 2),
+    (4, 3),
+    (4, 4),
+    (4, 5),
+    (4, 21),
+    (4, 22),
+    (4, 23),
+    (4, 24),
+    (4, 27),
+    (4, 46),
+    (9, 2),
+    (10, 2),
+    (11, 1),
+    (16, 1),
+    (18, 1),
+    (19, 2),
+    (20, 1),
+    (21, 1),
+)
 
 DREAME_STATE_MAP = {
     1: "running",
@@ -302,6 +326,51 @@ class DreameAdapter(BaseApplianceAdapter):
             result[CONF_REFRESH_TOKEN] = self._refresh_token
         return result
 
+    async def _fetch_device_properties(self, native_id: str) -> list[dict[str, Any]]:
+        """Query live MIoT properties via get_properties (listV2 does not include them)."""
+        collected: list[dict[str, Any]] = []
+        batch_size = 15
+        for idx in range(0, len(_POLL_MIOT_KEYS), batch_size):
+            batch = _POLL_MIOT_KEYS[idx : idx + batch_size]
+            payload = {
+                "did": native_id,
+                "id": idx // batch_size + 1,
+                "method": "get_properties",
+                "params": [
+                    {"did": native_id, "siid": siid, "piid": piid}
+                    for siid, piid in batch
+                ],
+            }
+            try:
+                if self._is_local:
+                    resp = await self._local_send(payload)
+                else:
+                    resp = await self._cloud_request(
+                        "POST", "/dreame-iot-com-10000/device/sendCommand", payload
+                    )
+            except (AdapterConnectionError, AdapterAuthError):
+                break
+            except Exception:
+                break
+            if not isinstance(resp, dict):
+                continue
+            data_field = resp.get("data")
+            if isinstance(data_field, dict) and isinstance(data_field.get("result"), list):
+                items = data_field["result"]
+            elif isinstance(resp.get("result"), list):
+                items = resp["result"]
+            elif isinstance(data_field, list):
+                items = data_field
+            else:
+                items = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("code", 0) != 0 or item.get("value") is None:
+                    continue
+                collected.append(item)
+        return collected
+
     async def async_fetch_appliances(self) -> list[ApplianceDevice]:
         payload = await self._cloud_request("POST", "/dreame-user-iot/iotuserbind/device/listV2", {})
         raw_devices = (
@@ -314,7 +383,15 @@ class DreameAdapter(BaseApplianceAdapter):
             native_id = str(raw.get("did") or raw.get("deviceId") or raw.get("id") or "")
             if not native_id:
                 continue
-            devices.append(self._normalize_device(native_id, raw))
+            enriched = dict(raw)
+            is_online = bool(enriched.get("online", True))
+            model_low = str(enriched.get("model") or "").lower()
+            has_props = bool(enriched.get("properties") or enriched.get("miot"))
+            if is_online and not has_props and "mower" not in model_low:
+                fetched_props = await self._fetch_device_properties(native_id)
+                if fetched_props:
+                    enriched["properties"] = fetched_props
+            devices.append(self._normalize_device(native_id, enriched))
         return devices
 
     @staticmethod
@@ -349,11 +426,11 @@ class DreameAdapter(BaseApplianceAdapter):
             state = self.normalize_state(status.get("state") or raw.get("state"))
         program_phase = DREAME_PHASE_LABELS.get(state_code) if isinstance(state_code, int) else None
 
-        suction_raw = miot.get("suction_level", status.get("suction_level", 1))
-        water_raw = miot.get("water_level", status.get("water_level", 2))
+        suction_raw = miot.get("suction_level", status.get("suction_level"))
+        water_raw = miot.get("water_level", status.get("water_level"))
         clean_mode_raw = miot.get("cleaning_mode", status.get("cleaning_mode"))
-        suction_label = SUCTION_LEVELS.get(suction_raw, str(suction_raw))
-        water_label = WATER_LEVELS.get(water_raw, str(water_raw))
+        suction_label = SUCTION_LEVELS.get(suction_raw, str(suction_raw)) if suction_raw is not None else None
+        water_label = WATER_LEVELS.get(water_raw, str(water_raw)) if water_raw is not None else None
         clean_mode_label = CLEANING_MODES.get(clean_mode_raw, str(clean_mode_raw)) if clean_mode_raw is not None else None
 
         dock = {
@@ -480,10 +557,15 @@ class DreameAdapter(BaseApplianceAdapter):
             CMD_PAUSE: {"siid": 2, "aiid": 2, "in": []},
             CMD_STOP: {"siid": 4, "aiid": 2, "in": []},
             CMD_DOCK_RETURN: {"siid": 3, "aiid": 1, "in": []},
-            CMD_DOCK_EMPTY: {"siid": 4, "aiid": 1, "in": [{"piid": 1, "value": 1}]},
-            CMD_DOCK_WASH_MOP: {"siid": 4, "aiid": 1, "in": [{"piid": 1, "value": 2}]},
-            CMD_DOCK_DRY_MOP: {"siid": 4, "aiid": 1, "in": [{"piid": 1, "value": 3}]},
+            # Correct Dreame MIoT dock actions (siid 15/1 = auto-empty, siid 4/4 + piid 10 = wash/dry mop)
+            CMD_DOCK_EMPTY: {"siid": 15, "aiid": 1, "in": []},
+            CMD_DOCK_WASH_MOP: {"siid": 4, "aiid": 4, "in": [{"piid": 10, "value": "2,1"}]},
+            CMD_DOCK_DRY_MOP: {"siid": 4, "aiid": 4, "in": [{"piid": 10, "value": "3,1"}]},
         }
+        rev_suction = {v.lower(): k for k, v in SUCTION_LEVELS.items()}
+        rev_water = {v.lower(): k for k, v in WATER_LEVELS.items()}
+        rev_clean = {v.lower(): k for k, v in CLEANING_MODES.items()}
+
         if command == CMD_START and (params.get("rooms") or params.get("segments")):
             segments = params.get("segments") or params.get("rooms") or []
             payload = {
@@ -494,31 +576,39 @@ class DreameAdapter(BaseApplianceAdapter):
         elif command in action_map:
             payload = {"did": appliance_id, "method": "action", "params": action_map[command]}
         elif command == CMD_SET_PROGRAM:
-            segments = params.get("segments") or params.get("rooms") or []
-            payload = {
-                "did": appliance_id,
-                "method": "action",
-                "params": {"siid": 4, "aiid": 1, "in": [{"piid": 10, "value": segments}]},
-            }
+            segments = params.get("segments") or params.get("rooms")
+            if segments:
+                payload = {
+                    "did": appliance_id,
+                    "method": "action",
+                    "params": {"siid": 4, "aiid": 1, "in": [{"piid": 10, "value": segments}]},
+                }
+            elif params.get("program") is not None:
+                prog_val = params["program"]
+                suction_code = rev_suction.get(str(prog_val).lower(), prog_val)
+                payload = {
+                    "did": appliance_id,
+                    "method": "set_properties",
+                    "params": [{"siid": 4, "piid": 4, "value": suction_code}],
+                }
+            else:
+                raise AdapterConnectionError("Dreame set_program requires a program or non-empty segments")
         elif command == CMD_SET_CHILD_LOCK:
             payload = {
                 "did": appliance_id,
                 "method": "set_properties",
-                "params": [{"siid": 7, "piid": 4, "value": bool(params.get("enabled", True))}],
+                "params": [{"siid": 4, "piid": 27, "value": bool(params.get("enabled", True))}],
             }
         elif command == CMD_SET_OPTION:
             if "option" in params:
                 opt = str(params["option"])
                 val = params.get("value")
-                rev_suction = {v.lower(): k for k, v in SUCTION_LEVELS.items()}
-                rev_water = {v.lower(): k for k, v in WATER_LEVELS.items()}
-                rev_clean = {v.lower(): k for k, v in CLEANING_MODES.items()}
                 if opt in ("suction", "suction_level"):
                     prop = {"siid": 4, "piid": 4, "value": rev_suction.get(str(val).lower(), val)}
                 elif opt == "water_level":
                     prop = {"siid": 4, "piid": 5, "value": rev_water.get(str(val).lower(), val)}
                 elif opt == "cleaning_mode":
-                    prop = {"siid": 4, "piid": 1, "value": rev_clean.get(str(val).lower(), val)}
+                    prop = {"siid": 4, "piid": 23, "value": rev_clean.get(str(val).lower(), val)}
                 elif opt == "mop_extend":
                     prop = {"siid": 4, "piid": 46, "value": str(val).lower() in ("on", "true", "1") or val is True}
                 else:
