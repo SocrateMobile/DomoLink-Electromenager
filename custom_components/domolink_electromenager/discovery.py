@@ -516,8 +516,22 @@ def _discover_from_ha_entries(hass: HomeAssistant) -> list[DiscoveredAppliance]:
         all_entries = entries_mgr.async_entries()
     except Exception:
         return found
+    has_localthings = False
     for entry in all_entries:
         dom = str(getattr(entry, "domain", "")).lower()
+        if dom == "localthings":
+            if not has_localthings:
+                has_localthings = True
+                found.append(
+                    DiscoveredAppliance(
+                        brand="samsung_local",
+                        host="localthings",
+                        port=0,
+                        name="Samsung Local (LocalThings)",
+                        service_type="ha:localthings",
+                    )
+                )
+            continue
         if dom not in _HA_DOMAIN_TO_BRAND:
             continue
         brand, default_port = _HA_DOMAIN_TO_BRAND[dom]

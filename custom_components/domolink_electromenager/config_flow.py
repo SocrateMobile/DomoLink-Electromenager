@@ -261,9 +261,12 @@ class DomoLinkElectroConfigFlow(ConfigFlow, domain=DOMAIN):
                 CONF_HOST: item.host,
                 CONF_USE_LOCAL: True,
             }
-            # Direct 1-step installation for local_only brands without re-asking for IP
-            if str(BRANDS.get(self._brand, {}).get("auth", "")) == "local_only":
+            # Direct 1-step installation for local_only and ha_bridge brands
+            auth_kind = str(BRANDS.get(self._brand, {}).get("auth", ""))
+            if auth_kind == "local_only":
                 return await self.async_step_auth({CONF_HOST: item.host})
+            if auth_kind == "ha_bridge":
+                return await self.async_step_auth({})
             return await self.async_step_auth()
 
         self._discovered = [

@@ -63,6 +63,12 @@ class DomoLinkProgramSelect(DomoLinkElectroEntity, SelectEntity):
 
 
 _OPTION_LABELS_FR: dict[str, str] = {
+    "temperature": "Température",
+    "spin_speed": "Essorage",
+    "rinse_cycles": "Nombre de rinçages",
+    "dryness": "Degré de séchage",
+    "dryness_level": "Degré de séchage",
+    "soil_level": "Niveau de salissure",
     "sound_mode": "Mode sonore",
     "sound_program": "Programme DSP",
     "zone2_power": "Alimentation Zone 2",

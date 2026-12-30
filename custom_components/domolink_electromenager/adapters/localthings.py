@@ -11,7 +11,7 @@ import logging
 import re
 from typing import Any
 
-from ..models import ApplianceAlert, ApplianceCategory, ApplianceDevice
+from ..models import ApplianceAlert, ApplianceCategory, ApplianceDevice, ConsumableItem
 from .base import AdapterConnectionError, BaseApplianceAdapter
 
 _LOGGER = logging.getLogger(__name__)
@@ -54,6 +54,31 @@ _PHASE_FR: dict[str, str] = {
     "sanitizing": "Hygiène",
 }
 
+# Samsung Washer Cycle Table 02 (LocalThings translation_key == "washer_cycle_table_02")
+_WASHER_CYCLE_TABLE_02_FR: dict[str, str] = {
+    "1b": "Coton",
+    "1c": "Eco 40-60",
+    "1e": "Rapide 15 minutes",
+    "1f": "Froid intense",
+    "20": "Vapeur hygiène",
+    "21": "Couleurs",
+    "22": "Laine",
+    "23": "Vêtements d'extérieur",
+    "24": "Draps",
+    "25": "Synthétiques",
+    "26": "Délicat",
+    "27": "Rinçage + essorage",
+    "28": "Vidange / essorage",
+    "2a": "Jeans",
+    "2e": "Spécial bébé",
+    "2f": "Vêtements de sport",
+    "30": "Temps nuageux",
+    "32": "Chemises",
+    "33": "Serviettes",
+    "34": "Mixte",
+    "3a": "Nettoyage du tambour",
+}
+
 
 def _safe_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
@@ -74,8 +99,8 @@ def _parse_remaining_seconds(state_str: str, unit: str = "") -> int | None:
     s = str(state_str or "").strip()
     if not s or s.lower() in ("unknown", "unavailable", "none", "null"):
         return None
-    # ISO timestamp (e.g. completion_time = "2026-12-30T16:45:00+00:00")
-    if "T" in s and ("-" in s):
+    # ISO timestamp (e.g. finish_time / completion_time = "2026-12-30T16:45:00+00:00")
+    if "T" in s and "-" in s:
         try:
             dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
             if dt.tzinfo is None:
@@ -110,7 +135,7 @@ def _infer_category(model: str, name: str, entity_ids: list[str]) -> ApplianceCa
     blob = f"{model} {name} {' '.join(entity_ids)}".lower()
     if any(k in blob for k in ("dishwasher", "lave-vaisselle", "lave_vaisselle")):
         return ApplianceCategory.DISHWASHER
-    if any(k in blob for k in ("washer", "dryer", "laundry", "lave-linge", "lave_linge", "seche", "sèche", "spin", "rinse")):
+    if any(k in blob for k in ("washer", "dryer", "laundry", "lave-linge", "lave_linge", "seche", "sèche", "spin", "rinse", "essorage", "rincage", "rinçage")):
         return ApplianceCategory.LAUNDRY
     if any(k in blob for k in ("fridge", "refrigerator", "freezer", "frigo", "réfrigérateur")):
         return ApplianceCategory.REFRIGERATION
@@ -167,6 +192,7 @@ class LocalThingsAdapter(BaseApplianceAdapter):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._entity_map: dict[str, dict[str, str]] = {}
+        self._program_code_map: dict[str, dict[str, str]] = {}
 
     def _get_localthings_devices(self) -> list[Any]:
         if self.hass is None:
@@ -231,6 +257,7 @@ class LocalThingsAdapter(BaseApplianceAdapter):
         devices = self._get_localthings_devices()
         results: list[ApplianceDevice] = []
         self._entity_map = {}
+        self._program_code_map = {}
 
         for dev in devices:
             native_id = str(dev.id)
@@ -263,10 +290,11 @@ class LocalThingsAdapter(BaseApplianceAdapter):
             door_open: bool | None = None
             remote_start_ready: bool | None = None
             alerts: list[ApplianceAlert] = []
-            consumables = []
+            consumables: list[ConsumableItem] = []
             supported_options: dict[str, list[str]] = {}
             extra: dict[str, Any] = {"source": "localthings"}
             controls: dict[str, str] = {}
+            prog_label_to_code: dict[str, str] = {}
 
             for ent in ent_entries:
                 eid = ent.entity_id
@@ -278,66 +306,95 @@ class LocalThingsAdapter(BaseApplianceAdapter):
                     online = True
                 attrs = dict(st.attributes or {})
                 domain = eid.split(".", 1)[0]
+                tkey = str(getattr(ent, "translation_key", None) or "").strip().lower()
                 key_hint = f"{eid} {ent.original_name or ''} {attrs.get('friendly_name') or ''}".lower()
                 unit = str(attrs.get("unit_of_measurement") or "")
                 dev_cls = str(attrs.get("device_class") or "").lower()
 
                 if domain == "switch":
-                    if any(k in key_hint for k in ("power", "alimentation", "marche")):
+                    if tkey in ("power", "power_state") or any(k in key_hint for k in ("power", "alimentation", "marche")):
                         controls["power"] = eid
                         if val.lower() in ("on", "off"):
                             is_on = val.lower() == "on"
-                    elif any(k in key_hint for k in ("child_lock", "sécurité_enfant")):
+                    elif tkey == "child_lock" or any(k in key_hint for k in ("child_lock", "securite_enfant", "sécurité_enfant")):
                         controls["child_lock"] = eid
                         if val.lower() in ("on", "off"):
                             child_lock = val.lower() == "on"
-                    elif any(k in key_hint for k in ("remote", "smart_control")):
+                    elif tkey in ("remote_control", "smart_control") or any(k in key_hint for k in ("remote_control", "smart_control", "demarrage_a_distance", "démarrage_à_distance")):
                         if val.lower() in ("on", "off"):
                             remote_start_ready = val.lower() == "on"
                     continue
 
                 if domain == "button":
-                    if any(k in key_hint for k in ("start", "démarrer", "resume", "play")):
+                    if tkey in ("start", "resume") or any(k in key_hint for k in ("start", "demarrer", "démarrer", "resume", "play")):
                         controls["start"] = eid
-                    elif "pause" in key_hint:
+                    elif tkey == "pause" or "pause" in key_hint:
                         controls["pause"] = eid
-                    elif any(k in key_hint for k in ("stop", "cancel", "arrêt")):
+                    elif tkey in ("stop", "cancel") or any(k in key_hint for k in ("stop", "cancel", "arret", "arrêt")):
                         controls["stop"] = eid
                     continue
 
                 if domain == "select":
                     opts = [str(o) for o in (attrs.get("options") or []) if o]
-                    if any(k in key_hint for k in ("course", "program", "cycle")):
-                        if val.lower() not in ("unknown", "unavailable", "none"):
-                            program_name = val
+                    is_table02 = tkey == "washer_cycle_table_02"
+                    if (
+                        is_table02
+                        or "cycle_table" in tkey
+                        or tkey in ("course", "program", "cycle", "washer_cycle", "dryer_cycle")
+                        or any(k in key_hint for k in ("course", "program", "cycle"))
+                    ):
                         controls["program"] = eid
-                        if opts:
-                            supported_options["program"] = opts
-                    elif any(k in key_hint for k in ("temp", "temperature")):
+                        if is_table02:
+                            mapped_opts: list[str] = []
+                            for code in opts:
+                                lbl = _WASHER_CYCLE_TABLE_02_FR.get(code.lower(), code)
+                                mapped_opts.append(lbl)
+                                prog_label_to_code[lbl] = code
+                            if mapped_opts:
+                                supported_options["program"] = mapped_opts
+                            if val.lower() not in ("unknown", "unavailable", "none"):
+                                program_name = _WASHER_CYCLE_TABLE_02_FR.get(val.lower(), val)
+                        else:
+                            if opts:
+                                supported_options["program"] = opts
+                            if val.lower() not in ("unknown", "unavailable", "none"):
+                                program_name = val
+                    elif tkey in ("wash_temperature", "water_temperature", "temperature") or any(k in key_hint for k in ("wash_temperature", "water_temperature", "temperature_de_lavage", "température")):
                         controls["option:temperature"] = eid
                         if opts:
                             supported_options["temperature"] = opts
+                        if val.lower() not in ("unknown", "unavailable", "none"):
+                            extra["temperature"] = val
                         t_val = _safe_float(val)
                         if t_val is not None:
                             target_temp = t_val
-                    elif any(k in key_hint for k in ("spin", "essorage")):
+                    elif tkey in ("spin_speed", "spin_level") or any(k in key_hint for k in ("spin", "essorage")):
                         controls["option:spin_speed"] = eid
                         if opts:
                             supported_options["spin_speed"] = opts
                         if val.lower() not in ("unknown", "unavailable", "none"):
                             spin_speed = val
-                    elif any(k in key_hint for k in ("dry", "séchage", "sechage")):
+                            extra["spin_speed"] = val
+                    elif tkey in ("dry_level", "dryness_level", "dryness") or any(k in key_hint for k in ("dry_level", "dryness", "séchage", "sechage")):
                         controls["option:dryness"] = eid
                         if opts:
                             supported_options["dryness"] = opts
                         if val.lower() not in ("unknown", "unavailable", "none"):
                             dryness_level = val
-                    elif any(k in key_hint for k in ("soil", "rinse", "salissure")):
-                        opt_k = "soil_level" if "soil" in key_hint or "salissure" in key_hint else "rinse_cycles"
-                        controls[f"option:{opt_k}"] = eid
+                            extra["dryness"] = val
+                    elif tkey == "rinse_cycles" or any(k in key_hint for k in ("rinse", "rincage", "rinçage")):
+                        controls["option:rinse_cycles"] = eid
                         if opts:
-                            supported_options[opt_k] = opts
-                    elif any(k in key_hint for k in ("machine_state", "operating_state", "operation")):
+                            supported_options["rinse_cycles"] = opts
+                        if val.lower() not in ("unknown", "unavailable", "none"):
+                            extra["rinse_cycles"] = val
+                    elif tkey == "soil_level" or any(k in key_hint for k in ("soil", "salissure")):
+                        controls["option:soil_level"] = eid
+                        if opts:
+                            supported_options["soil_level"] = opts
+                        if val.lower() not in ("unknown", "unavailable", "none"):
+                            extra["soil_level"] = val
+                    elif tkey in ("machine_state", "operating_state", "operation_state") or any(k in key_hint for k in ("machine_state", "etat_de_la_machine", "operating_state")):
                         controls["machine_state_select"] = eid
                         if val.lower() not in ("unknown", "unavailable", "none"):
                             raw_machine_state = val
@@ -347,19 +404,31 @@ class LocalThingsAdapter(BaseApplianceAdapter):
                     if val.lower() not in ("on", "off"):
                         continue
                     bval = val.lower() == "on"
-                    if any(k in key_hint for k in ("child_lock", "sécurité_enfant")):
+                    if tkey == "child_lock" or any(k in key_hint for k in ("child_lock", "securite_enfant", "sécurité_enfant")):
                         child_lock = bval
-                    elif any(k in key_hint for k in ("door", "porte")):
+                    elif tkey in ("door", "door_lock", "door_open") or any(k in key_hint for k in ("door", "porte")):
                         door_open = bval if "lock" not in key_hint else (not bval)
-                    elif any(k in key_hint for k in ("remote", "smart_control")):
+                    elif tkey in ("remote_control", "smart_control") or any(k in key_hint for k in ("remote_control", "smart_control", "demarrage_a_distance", "démarrage_à_distance")):
                         remote_start_ready = bval
-                    elif any(k in key_hint for k in ("detergent", "lessive")):
+                    elif tkey == "detergent_low" or any(k in key_hint for k in ("detergent", "lessive")):
+                        extra["detergent_status"] = "Bas" if bval else "OK"
                         consumables.append(
-                            self.build_consumable("detergent", "Lessive", 5 if bval else 80)
+                            ConsumableItem(
+                                key="detergent",
+                                label="Lessive (Bas)" if bval else "Lessive (OK)",
+                                remaining_pct=0 if bval else 100,
+                                status="replace" if bval else "ok",
+                            )
                         )
-                    elif any(k in key_hint for k in ("softener", "adoucissant")):
+                    elif tkey == "softener_low" or any(k in key_hint for k in ("softener", "adoucissant")):
+                        extra["softener_status"] = "Bas" if bval else "OK"
                         consumables.append(
-                            self.build_consumable("softener", "Adoucissant", 5 if bval else 80)
+                            ConsumableItem(
+                                key="softener",
+                                label="Adoucissant (Bas)" if bval else "Adoucissant (OK)",
+                                remaining_pct=0 if bval else 100,
+                                status="replace" if bval else "ok",
+                            )
                         )
                     elif any(k in key_hint for k in ("error", "fault", "alarm")) and bval:
                         alerts.append(
@@ -374,25 +443,32 @@ class LocalThingsAdapter(BaseApplianceAdapter):
                 if domain == "sensor":
                     if val.lower() in ("unknown", "unavailable", "none", ""):
                         continue
-                    if any(k in key_hint for k in ("progress", "avancement", "pourcentage")) or unit == "%":
+                    # 1. Language-independent translation_key matching first
+                    if tkey == "machine_state" or any(k in key_hint for k in ("machine_state", "etat_de_la_machine", "operating_state", "operation_state")):
+                        raw_machine_state = val
+                    elif tkey == "progress_percentage" or unit == "%":
                         p_val = _safe_float(val)
                         if p_val is not None and 0 <= p_val <= 100:
                             progress_pct = int(round(p_val))
-                    elif any(k in key_hint for k in ("remaining", "time_left", "temps_restant")):
-                        rem = _parse_remaining_seconds(val, unit)
+                    elif tkey in ("progress", "job_state", "washer_job_state", "dryer_job_state") or any(k in key_hint for k in ("job_state", "jobstate", "phase", "cycle_state", "progression")):
+                        # If numeric with no phase text, treat as %; otherwise it's the wash phase (wash/rinse/spin...)
+                        if re.fullmatch(r"\d+(?:\.\d+)?", val.strip()):
+                            p_val = _safe_float(val)
+                            if p_val is not None and 0 <= p_val <= 100 and progress_pct is None:
+                                progress_pct = int(round(p_val))
+                        else:
+                            raw_phase = val
+                    elif tkey in ("completion_minutes", "remaining_time", "remaining_minutes") or any(k in key_hint for k in ("completion_minutes", "temps_avant_la_fin", "temps_restant", "remaining", "time_left")):
+                        rem = _parse_remaining_seconds(val, unit or "min")
                         if rem is not None:
                             remaining_seconds = rem
-                    elif any(k in key_hint for k in ("completion_time", "finish_time", "fin_prevue", "fin_prévue")):
+                    elif tkey in ("finish_time", "completion_time") or any(k in key_hint for k in ("finish_time", "completion_time", "heure_de_fin", "fin_prevue", "fin_prévue")):
                         if remaining_seconds is None:
                             rem = _parse_remaining_seconds(val, unit)
                             if rem is not None:
                                 remaining_seconds = rem
-                    elif any(k in key_hint for k in ("job_state", "jobstate", "phase", "cycle_state", "washer_job", "dryer_job")):
-                        raw_phase = val
-                    elif any(k in key_hint for k in ("machine_state", "operating_state", "operation_state", "status")):
-                        raw_machine_state = val
-                    elif any(k in key_hint for k in ("course", "program", "cycle")):
-                        program_name = val
+                    elif tkey in ("washer_cycle_table_02", "course", "program", "cycle") or any(k in key_hint for k in ("course", "program", "cycle")):
+                        program_name = _WASHER_CYCLE_TABLE_02_FR.get(val.lower(), val) if tkey == "washer_cycle_table_02" else val
                     elif dev_cls == "energy" or unit.lower() in ("kwh", "wh"):
                         e_val = _safe_float(val)
                         if e_val is not None and e_val >= 0:
@@ -402,18 +478,23 @@ class LocalThingsAdapter(BaseApplianceAdapter):
                         # LocalThings firmware sometimes emits -500 W placeholder when unsupported
                         if pw is not None and pw >= 0:
                             power_w = round(pw, 1)
-                    elif dev_cls == "temperature" or "temp" in key_hint:
+                    elif dev_cls == "temperature" or "°" in unit or tkey in ("wash_temperature", "water_temperature", "temperature", "current_temperature", "target_temperature"):
+                        # Strict temperature check: never match French "temps_avant_la_fin"
                         tv = _safe_float(val)
                         if tv is not None:
-                            if "target" in key_hint or "water" in key_hint or "cible" in key_hint:
+                            if "target" in tkey or "wash" in tkey or "water" in tkey or "cible" in key_hint:
                                 target_temp = tv
                             else:
                                 current_temp = tv
-                    elif any(k in key_hint for k in ("spin", "essorage")):
+                    elif tkey in ("spin_speed", "spin_level") or any(k in key_hint for k in ("spin", "essorage")):
                         spin_speed = val
-                    elif any(k in key_hint for k in ("dry", "séchage", "sechage")):
+                        extra["spin_speed"] = val
+                    elif tkey in ("dry_level", "dryness_level") or any(k in key_hint for k in ("dry_level", "séchage", "sechage")):
                         dryness_level = val
-                    elif any(k in key_hint for k in ("alarm", "error", "fault")):
+                        extra["dryness"] = val
+                    elif tkey == "rinse_cycles" or any(k in key_hint for k in ("rinse", "rincage", "rinçage")):
+                        extra["rinse_cycles"] = val
+                    elif tkey in ("alarm_code", "error_code") or any(k in key_hint for k in ("alarm", "error", "fault")):
                         if val.lower() not in ("0", "none", "no_error", "ok", "normal", ""):
                             alerts.append(
                                 ApplianceAlert(
@@ -431,6 +512,9 @@ class LocalThingsAdapter(BaseApplianceAdapter):
                 is_on = norm_state not in ("off",)
 
             self._entity_map[native_id] = controls
+            if prog_label_to_code:
+                self._program_code_map[native_id] = prog_label_to_code
+
             results.append(
                 ApplianceDevice(
                     uid=self.make_uid(native_id),
@@ -516,13 +600,16 @@ class LocalThingsAdapter(BaseApplianceAdapter):
                     "select", "select_option", {"entity_id": controls["machine_state_select"], "option": "stop"}, blocking=True
                 )
                 return
-        if command == "select_program" and "program" in controls and p.get("program"):
+        if command in ("set_program", "select_program") and "program" in controls and p.get("program"):
+            chosen = str(p["program"])
+            code_map = self._program_code_map.get(appliance_id) or {}
+            raw_opt = code_map.get(chosen, chosen)
             await self.hass.services.async_call(
-                "select", "select_option", {"entity_id": controls["program"], "option": str(p["program"])}, blocking=True
+                "select", "select_option", {"entity_id": controls["program"], "option": raw_opt}, blocking=True
             )
             return
         if command == "set_option":
-            opt_key = str(p.get("key") or "")
+            opt_key = str(p.get("option") or p.get("key") or "")
             opt_val = p.get("value")
             eid = controls.get(f"option:{opt_key}")
             if eid and opt_val is not None:
