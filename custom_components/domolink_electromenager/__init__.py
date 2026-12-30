@@ -459,6 +459,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 err,
             )
             updated_tokens = None
+        elif coordinator.is_local_hub:
+            _LOGGER.info(
+                "Local appliance %s appears powered off at startup (%s); loading entry in standby/off state.",
+                coordinator.brand,
+                err,
+            )
+            updated_tokens = None
         else:
             raise ConfigEntryNotReady(str(err)) from err
     if updated_tokens:

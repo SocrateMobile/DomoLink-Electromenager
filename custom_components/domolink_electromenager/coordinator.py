@@ -169,6 +169,18 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
         return out
 
     @property
+    def is_local_hub(self) -> bool:
+        """Return True if this hub communicates directly with a local LAN device (which may be powered off)."""
+        meta = BRANDS.get(self.brand, {})
+        if str(meta.get("auth", "")) == "local_only":
+            return True
+        if bool(self.entry.data.get("use_local")) or bool(
+            meta.get("supports_local") and self.entry.data.get("host")
+        ):
+            return True
+        return False
+
+    @property
     def show_sidebar_panel(self) -> bool:
         """Return whether the sidebar panel is enabled for this entry."""
         if CONF_SHOW_SIDEBAR_PANEL in self.entry.options:
@@ -210,7 +222,20 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
                 raise ConfigEntryAuthFailed(str(retry_err)) from retry_err
             except (AdapterConnectionError, aiohttp.ClientError) as retry_conn_err:
                 raise UpdateFailed(str(retry_conn_err)) from retry_conn_err
-        except (AdapterConnectionError, aiohttp.ClientError, TimeoutError) as err:
+        except (AdapterConnectionError, aiohttp.ClientError, TimeoutError, OSError) as err:
+            if self.is_local_hub:
+                _LOGGER.debug(
+                    "Local device %s unreachable (likely powered off): %s",
+                    self.brand,
+                    err,
+                )
+                fallback = await self._async_build_powered_off_fallback()
+                if not self._first_poll_done:
+                    self._first_poll_done = True
+                    self._started_empty = len(
+                        {u: d for u, d in fallback.items() if not d.extra.get("cached_placeholder")}
+                    ) == 0
+                return fallback
             raise UpdateFailed(f"Communication error with {self.brand}: {err}") from err
 
         result = {dev.uid: dev for dev in devices}
@@ -249,6 +274,21 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
         await self._async_run_cold_monitoring(result)
         await self._async_process_notifications(result)
         return result
+
+    async def _async_build_powered_off_fallback(self) -> dict[str, ApplianceDevice]:
+        """Return existing or cached local devices cleanly marked as powered off (not in error)."""
+        source: dict[str, ApplianceDevice] = {}
+        if self.data:
+            source = dict(self.data)
+        else:
+            source = await self._async_load_cached_devices_offline()
+        for dev in source.values():
+            dev.online = False
+            dev.state = "off"
+            dev.is_on = False
+            dev.program_phase = "Éteint"
+            dev.power_w = 0.0 if dev.power_w is not None else None
+        return source
 
     def _adjust_adaptive_poll_interval(
         self, devices: dict[str, ApplianceDevice]
