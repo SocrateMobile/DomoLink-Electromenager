@@ -10,7 +10,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CMD_DOCK, CMD_PAUSE, CMD_START, DOMAIN
+from .const import CMD_DOCK_RETURN, CMD_PAUSE, CMD_START, DOMAIN
 from .coordinator import DomoLinkElectroCoordinator
 from .entity import DomoLinkElectroEntity
 from .models import ApplianceCategory
@@ -74,4 +74,4 @@ class DomoLinkLawnMower(DomoLinkElectroEntity, LawnMowerEntity):
         await self.coordinator.async_execute_command(self._appliance_uid, CMD_PAUSE)
 
     async def async_dock(self) -> None:
-        await self.coordinator.async_execute_command(self._appliance_uid, CMD_DOCK)
+        await self.coordinator.async_execute_command(self._appliance_uid, CMD_DOCK_RETURN)

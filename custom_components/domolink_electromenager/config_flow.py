@@ -155,10 +155,25 @@ def _build_auth_schema(brand: str, defaults: dict[str, Any] | None = None) -> vo
         fields[vol.Required("device_name", default=d.get("device_name", ""))] = str
         fields[vol.Required("category", default=d.get("category", "cooking"))] = vol.In(cat_choices)
         fields[vol.Optional("room", default=d.get("room", ""))] = str
-        fields[vol.Required("power_entity", default=d.get("power_entity", ""))] = power_sel
+        power_kw: dict[str, Any] = (
+            {"description": {"suggested_value": d["power_entity"]}}
+            if d.get("power_entity")
+            else {}
+        )
+        fields[vol.Required("power_entity", **power_kw)] = power_sel
         fields[vol.Optional("power_threshold_w", default=d.get("power_threshold_w", 15))] = vol.Coerce(float)
-        fields[vol.Optional("energy_entity", default=d.get("energy_entity", ""))] = energy_sel
-        fields[vol.Optional("switch_entity", default=d.get("switch_entity", ""))] = switch_sel
+        energy_kw: dict[str, Any] = (
+            {"description": {"suggested_value": d["energy_entity"]}}
+            if d.get("energy_entity")
+            else {}
+        )
+        fields[vol.Optional("energy_entity", **energy_kw)] = energy_sel
+        switch_kw: dict[str, Any] = (
+            {"description": {"suggested_value": d["switch_entity"]}}
+            if d.get("switch_entity")
+            else {}
+        )
+        fields[vol.Optional("switch_entity", **switch_kw)] = switch_sel
         return vol.Schema(fields)
     elif auth_type == "local_only":
         fields[vol.Required(CONF_HOST, default=d.get(CONF_HOST, ""))] = str

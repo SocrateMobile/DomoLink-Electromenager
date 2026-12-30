@@ -37,6 +37,7 @@ def _install_ha_mocks() -> dict[str, Any]:
         SELECT = "select"
         NUMBER = "number"
         VACUUM = "vacuum"
+        LAWN_MOWER = "lawn_mower"
         FAN = "fan"
         MEDIA_PLAYER = "media_player"
 
@@ -877,3 +878,88 @@ def test_zeroconf_and_scan_ignore_already_configured_devices(monkeypatch: pytest
         assert flow4._discovered[0].brand == "liebherr"
 
     asyncio.run(_run())
+
+
+def test_all_platforms_importable_and_manual_power_schema() -> None:
+    """Every platform in PLATFORMS must import cleanly, and manual_power optional selectors must not default to ''."""
+    import importlib
+    from enum import IntFlag
+
+    # Ensure homeassistant.components.lawn_mower stub is present for import verification
+    if "homeassistant.components.lawn_mower" not in sys.modules:
+        lm_mod = types.ModuleType("homeassistant.components.lawn_mower")
+
+        class LawnMowerActivity(StrEnum):
+            MOWING = "mowing"
+            PAUSED = "paused"
+            DOCKED = "docked"
+            RETURNING = "returning"
+            ERROR = "error"
+
+        class LawnMowerEntityFeature(IntFlag):
+            START_MOWING = 1
+            PAUSE = 2
+            DOCK = 4
+
+        class LawnMowerEntity:
+            pass
+
+        lm_mod.LawnMowerActivity = LawnMowerActivity
+        lm_mod.LawnMowerEntity = LawnMowerEntity
+        lm_mod.LawnMowerEntityFeature = LawnMowerEntityFeature
+        sys.modules["homeassistant.components.lawn_mower"] = lm_mod
+
+    if "homeassistant.components.media_player" not in sys.modules:
+        mp_mod = types.ModuleType("homeassistant.components.media_player")
+
+        class MediaPlayerDeviceClass(StrEnum):
+            TV = "tv"
+            SPEAKER = "speaker"
+            RECEIVER = "receiver"
+
+        class MediaPlayerState(StrEnum):
+            OFF = "off"
+            ON = "on"
+            IDLE = "idle"
+            PLAYING = "playing"
+            PAUSED = "paused"
+            STANDBY = "standby"
+
+        class MediaPlayerEntityFeature(IntFlag):
+            PAUSE = 1
+            PLAY = 2
+            STOP = 4
+            TURN_ON = 8
+            TURN_OFF = 16
+            VOLUME_SET = 32
+            VOLUME_STEP = 64
+            VOLUME_MUTE = 128
+            SELECT_SOURCE = 256
+            SELECT_SOUND_MODE = 512
+            NEXT_TRACK = 1024
+            PREVIOUS_TRACK = 2048
+
+        class MediaPlayerEntity:
+            pass
+
+        mp_mod.MediaPlayerDeviceClass = MediaPlayerDeviceClass
+        mp_mod.MediaPlayerState = MediaPlayerState
+        mp_mod.MediaPlayerEntityFeature = MediaPlayerEntityFeature
+        mp_mod.MediaPlayerEntity = MediaPlayerEntity
+        sys.modules["homeassistant.components.media_player"] = mp_mod
+
+    from custom_components.domolink_electromenager import PLATFORMS
+
+    for platform in PLATFORMS:
+        mod = importlib.import_module(
+            f"custom_components.domolink_electromenager.{str(platform)}"
+        )
+        assert hasattr(mod, "async_setup_entry"), f"Missing async_setup_entry in {platform}"
+
+    # Verify manual_power schema leaves optional entity selectors without empty string default
+    from custom_components.domolink_electromenager.config_flow import _build_auth_schema
+
+    schema = _build_auth_schema("manual_power")
+    for key in schema.schema:
+        if getattr(key, "schema", None) in ("energy_entity", "switch_entity", "power_entity"):
+            assert key.default is not "", f"Empty default on {key.schema} breaks HA EntitySelector"
