@@ -200,18 +200,19 @@ class DreameAdapter(BaseApplianceAdapter):
 
     @staticmethod
     def _resolve_cmd_path(bind_domain: str | None) -> str:
-        """Build per-device Dreame sendCommand path from listV2 bindDomain."""
+        """Build per-device Dreame sendCommand path from listV2 bindDomain.
+
+        Dreame bindDomain has the form '10000.mt.eu.iot.dreame.tech:19973' (where
+        the port is MQTT and the leading numeric subdomain is the HTTP command host).
+        """
         if not bind_domain:
             return "/dreame-iot-com-10000/device/sendCommand"
         bd = str(bind_domain).strip().lstrip("/")
         if bd.startswith("dreame-iot-com-"):
             return f"/{bd.split('/')[0]}/device/sendCommand"
-        if ":" in bd:
-            port_part = bd.rsplit(":", 1)[-1].strip()
-            if port_part.isdigit():
-                return f"/dreame-iot-com-{port_part}/device/sendCommand"
-        first = bd.split(".", 1)[0].strip()
-        if first and first.lower() not in ("eu", "us", "cn", "sg", "ru", "in", "iot", "dreame", "mova"):
+        host_part = bd.split(":", 1)[0].strip()
+        first = host_part.split(".", 1)[0].strip()
+        if first.isdigit():
             return f"/dreame-iot-com-{first}/device/sendCommand"
         return "/dreame-iot-com-10000/device/sendCommand"
 

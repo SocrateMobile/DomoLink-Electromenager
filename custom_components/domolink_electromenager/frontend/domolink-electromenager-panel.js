@@ -1795,6 +1795,12 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     return Boolean(app && winterMap[app.uid]);
   }
 
+  _supportsWinterMode(app) {
+    if (!app) return false;
+    if (app.category === "refrigeration") return false;
+    return app.category === "lawn_mower" || app.brand === "manual_power";
+  }
+
   _effectiveStateInfo(app) {
     if (this._isWinterMode(app)) return STATE_META.winter;
     if (app && app.online === false && app.state !== "off") return STATE_META.offline;
@@ -2125,7 +2131,11 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
               </div>
             </div>
             <div style="display:flex;gap:8px;align-items:center">
-              <button class="btn btn-sm ${isWinter ? "btn-primary" : ""}" id="modal-toggle-winter" data-uid="${esc(app.uid)}" title="Mettre l'appareil en hivernage (affiche En hivernage sans alerte ni erreur)">${isWinter ? "❄️ Hivernage actif" : "❄️ Mode hiver"}</button>
+              ${
+                isWinter || this._supportsWinterMode(app)
+                  ? `<button class="btn btn-sm ${isWinter ? "btn-primary" : ""}" id="modal-toggle-winter" data-uid="${esc(app.uid)}" title="Mettre l'appareil en hivernage (affiche En hivernage sans alerte ni erreur)">${isWinter ? "❄️ Hivernage actif" : "❄️ Mode hiver"}</button>`
+                  : ""
+              }
               <button class="btn btn-sm" id="modal-copy-diag" title="Copier le diagnostic JSON anonymisé pour le support">📋 Diagnostic</button>
               <button class="btn btn-sm" id="modal-close" aria-label="Fermer">✕</button>
             </div>

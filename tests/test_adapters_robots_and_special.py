@@ -431,7 +431,7 @@ def test_dreame_miot_normalization_and_commands() -> None:
                         "did": "dr_1",
                         "model": "dreame.vacuum.r2394",
                         "customName": "L20 Ultra",
-                        "bindDomain": "eu.iot.dreame.tech:10042",
+                        "bindDomain": "10042.mt.eu.iot.dreame.tech:19973",
                         "rooms": [{"id": 1, "name": "Salon"}],
                     }
                 ]

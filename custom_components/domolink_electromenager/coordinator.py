@@ -93,6 +93,7 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
         self._prev_states: dict[str, str] = {}
         self._prev_alerts: dict[str, set[str]] = {}
         self._started_empty: bool = False
+        self._started_offline_uids: set[str] = set()
         self._first_poll_done: bool = False
         self._cache_store: Any = None
         try:
@@ -259,18 +260,29 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
         if not self._first_poll_done:
             self._first_poll_done = True
             self._started_empty = len(live_devices) == 0
-        elif self._started_empty and live_devices:
-            # Hub started empty (e.g. during a 429 cooldown) and live devices are now back:
-            # reload entry once so all HA platform entities (sensor, switch, button, etc.) are registered.
-            self._started_empty = False
-            if hasattr(self.hass, "async_create_task") and hasattr(self.hass, "config_entries"):
-                _LOGGER.info(
-                    "Devices became available for %s after empty startup; reloading entry to register entities.",
-                    self.brand,
-                )
-                self.hass.async_create_task(
-                    self.hass.config_entries.async_reload(self.entry.entry_id)
-                )
+            self._started_offline_uids = {
+                uid for uid, d in live_devices.items() if not d.online
+            }
+        else:
+            recovered_offline = {
+                uid
+                for uid in self._started_offline_uids
+                if uid in live_devices and live_devices[uid].online
+            }
+            if (self._started_empty and live_devices) or recovered_offline:
+                # Hub started empty (e.g. 429 cooldown) or a bridge device (e.g. LocalThings /
+                # manual_power) was offline at boot before its source integration loaded:
+                # reload entry once so all dynamic HA platform entities are registered.
+                self._started_empty = False
+                self._started_offline_uids -= recovered_offline
+                if hasattr(self.hass, "async_create_task") and hasattr(self.hass, "config_entries"):
+                    _LOGGER.info(
+                        "Devices became available for %s after initial startup; reloading entry to register entities.",
+                        self.brand,
+                    )
+                    self.hass.async_create_task(
+                        self.hass.config_entries.async_reload(self.entry.entry_id)
+                    )
         self._adjust_adaptive_poll_interval(result)
         await self._async_run_cold_monitoring(result)
         await self._async_process_notifications(result)
