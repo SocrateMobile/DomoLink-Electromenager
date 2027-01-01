@@ -48,6 +48,7 @@ def default_user_prefs() -> dict[str, Any]:
         "eco_sensors": {
             "solar_entity": "",
             "tariff_entity": "",
+            "no_offpeak": False,
         },
     }
 
@@ -106,6 +107,8 @@ def merge_user_prefs(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, A
             merged["eco_sensors"]["solar_entity"] = str(e["solar_entity"] or "").strip()
         if "tariff_entity" in e:
             merged["eco_sensors"]["tariff_entity"] = str(e["tariff_entity"] or "").strip()
+        if "no_offpeak" in e:
+            merged["eco_sensors"]["no_offpeak"] = bool(e["no_offpeak"])
 
     return merged
 

@@ -899,6 +899,25 @@ _ATV_APPS: dict[str, str] = {
     "Disney+": "com.disney.disneyplus",
 }
 
+_ATV_APP_LABELS: dict[str, str] = {
+    **{pkg: name for name, pkg in _ATV_APPS.items()},
+    "com.mb.android": "Emby",
+    "com.apple.atve.androidtv.appletv": "Apple TV",
+    "tv.plex.android": "Plex",
+    "com.plexapp.android": "Plex",
+    "org.jellyfin.androidtv": "Jellyfin",
+    "org.videolan.vlc": "VLC",
+    "com.spotify.tv.android": "Spotify",
+    "com.molotov.app": "Molotov",
+    "com.canal.android.canal": "Canal+",
+    "fr.francetv.pluzz": "France TV",
+    "com.arte.tv": "Arte",
+    "org.xbmc.kodi": "Kodi",
+    "tv.twitch.android.app": "Twitch",
+    "com.google.android.tvlauncher": "Accueil TV",
+    "com.google.android.apps.tv.launcherx": "Accueil TV",
+}
+
 
 def _load_atv_library() -> Any:
     """Import the Android TV Remote library lazily (not needed for Roku models)."""
@@ -1038,7 +1057,7 @@ class TclTvAdapter(RokuAdapter):
         if remote is not None and remote.device_info:
             self._model = str(remote.device_info.get("model") or self._model)
         package = str((remote.current_app if remote is not None else "") or "")
-        app_name = next((name for name, pkg in _ATV_APPS.items() if pkg == package), package)
+        app_name = _ATV_APP_LABELS.get(package, package)
         sources = [*_ATV_SOURCE_KEYS, *_ATV_APPS]
         extra: dict[str, Any] = {
             "source": app_name if is_on else "",

@@ -220,16 +220,72 @@ const DOCK_LABELS_FR = {
   wash_water_temp: "Temp. eau lavage",
 };
 
+const DOCK_STATUS_FR = {
+  "0": "Inactif",
+  "1": "En veille",
+  "2": "Lavage serpillères",
+  "3": "Séchage",
+  "4": "En pause",
+  "5": "Vidage",
+  "6": "Remplissage eau",
+  idle: "Inactif",
+  washing: "Lavage serpillères",
+  drying: "Séchage",
+  emptying: "Vidage",
+  paused: "En pause",
+};
+
+const OPTION_VALUES_FR = {
+  true: "Oui",
+  on: "Oui",
+  false: "Non",
+  off: "Non",
+  quiet: "Silencieux",
+  standard: "Standard",
+  strong: "Fort",
+  turbo: "Turbo",
+  low: "Faible",
+  medium: "Moyen",
+  high: "Élevé",
+  sweep: "Aspiration",
+  mop: "Lavage",
+  "sweep & mop": "Aspiration + Lavage",
+  "mop after sweep": "Lavage après aspiration",
+};
+
+const TV_APP_NAMES = {
+  "com.mb.android": "Emby",
+  "com.netflix.ninja": "Netflix",
+  "com.google.android.youtube.tv": "YouTube",
+  "com.amazon.amazonvideo.livingroom": "Prime Video",
+  "com.disney.disneyplus": "Disney+",
+  "com.apple.atve.androidtv.appletv": "Apple TV",
+  "tv.plex.android": "Plex",
+  "com.plexapp.android": "Plex",
+  "org.jellyfin.androidtv": "Jellyfin",
+  "org.videolan.vlc": "VLC",
+  "com.spotify.tv.android": "Spotify",
+  "com.molotov.app": "Molotov",
+  "com.canal.android.canal": "Canal+",
+  "fr.francetv.pluzz": "France TV",
+  "com.arte.tv": "Arte",
+  "org.xbmc.kodi": "Kodi",
+  "tv.twitch.android.app": "Twitch",
+  "com.google.android.tvlauncher": "Accueil TV",
+  "com.google.android.apps.tv.launcherx": "Accueil TV",
+};
+
 function formatOptionLabel(val) {
-  const low = String(val).toLowerCase();
-  if (low === "true" || low === "on") return "Oui";
-  if (low === "false" || low === "off") return "Non";
-  return String(val);
+  const low = String(val).trim().toLowerCase();
+  return OPTION_VALUES_FR[low] || String(val);
 }
 
 function programLabel(name) {
-  const m = /Course_([0-9A-F]+)$/i.exec(String(name));
-  if (!m) return String(name);
+  const raw = String(name || "");
+  const low = raw.trim().toLowerCase();
+  if (TV_APP_NAMES[low]) return TV_APP_NAMES[low];
+  const m = /Course_([0-9A-F]+)$/i.exec(raw);
+  if (!m) return raw;
   const code = m[1].toUpperCase();
   return SAMSUNG_COURSE_NAMES[code] || `Programme ${code}`;
 }
@@ -817,6 +873,16 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
           tone: "neutral",
         };
       }
+    }
+    const ecoPrefs = this._data?.user_prefs?.eco_sensors || {};
+    if (ecoPrefs.no_offpeak) {
+      return {
+        badge: "Tarif de base",
+        text: deferrable.length
+          ? `Tarif unique (sans heures creuses) : ${deferrable.length} appareil(s) prêt(s) à démarrer librement.`
+          : "Tarif unique actif (sans heures creuses).",
+        tone: "neutral",
+      };
     }
     if (hour >= 11 && hour <= 15) {
       return {
@@ -2140,6 +2206,13 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
                     ${ecoCandidates.map((s) => `<option value="${esc(s.entity_id)}">${esc(s.name)}</option>`).join("")}
                   </datalist>
                 </div>
+                <div class="field">
+                  <label>Option tarifaire (Heures Creuses)</label>
+                  <select id="pref-eco-no-offpeak">
+                    <option value="false" ${!eco.no_offpeak ? "selected" : ""}>Avec Heures Creuses / Tempo</option>
+                    <option value="true" ${eco.no_offpeak ? "selected" : ""}>Pas d'heures creuses (tarif de base)</option>
+                  </select>
+                </div>
               </div>
             </div>
 
@@ -2534,9 +2607,9 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
     if (extra.cleaned_area_m2 !== undefined && extra.cleaned_area_m2 !== null) {
       detailItems.push(["Surface nettoyée", `${extra.cleaned_area_m2} m²`]);
     }
-    if (suctionVal) detailItems.push(["Aspiration", suctionVal]);
-    if (extra.water_level) detailItems.push(["Débit d'eau", extra.water_level]);
-    if (extra.cleaning_mode) detailItems.push(["Mode de nettoyage", extra.cleaning_mode]);
+    if (suctionVal) detailItems.push(["Aspiration", formatOptionLabel(suctionVal)]);
+    if (extra.water_level) detailItems.push(["Débit d'eau", formatOptionLabel(extra.water_level)]);
+    if (extra.cleaning_mode) detailItems.push(["Mode de nettoyage", formatOptionLabel(extra.cleaning_mode)]);
 
     const dockEntries = dockInfo && typeof dockInfo === "object"
       ? Object.entries(dockInfo).filter(([, v]) => v !== null && v !== undefined && v !== "")
@@ -2578,7 +2651,7 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
             ${dockEntries.map(([k, v]) => {
               const label = DOCK_LABELS_FR[k] || k;
               let valStr = typeof v === "boolean" ? (v ? "Oui" : "Non") : String(v);
-              if (k === "status" && valStr.toLowerCase() === "idle") valStr = "Inactif";
+              if (k === "status") valStr = DOCK_STATUS_FR[valStr.trim().toLowerCase()] || valStr;
               if (k === "wash_water_temp" && !valStr.includes("°")) valStr = `${valStr} °C`;
               return `<div class="kv-item"><div class="kv-k">${esc(label)}</div><div class="kv-v">${esc(valStr)}</div></div>`;
             }).join("")}
@@ -2779,6 +2852,7 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
           eco_sensors: {
             solar_entity: root.getElementById("pref-eco-solar")?.value || "",
             tariff_entity: root.getElementById("pref-eco-tariff")?.value || "",
+            no_offpeak: root.getElementById("pref-eco-no-offpeak")?.value === "true",
           },
         });
         this._settingsOpen = false;

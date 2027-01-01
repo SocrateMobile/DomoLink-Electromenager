@@ -486,10 +486,12 @@ class DomoLinkElectroCoordinator(DataUpdateCoordinator[dict[str, ApplianceDevice
             _LOGGER.warning("Push listener stopped for %s: %s", self.brand, err)
 
     def _handle_push_update(self, device: ApplianceDevice) -> None:
-        """Merge a pushed ApplianceDevice update into coordinator data."""
+        """Merge a pushed ApplianceDevice update into coordinator data and trigger notifications."""
         current = dict(self.data or {})
         current[device.uid] = device
         self.async_set_updated_data(current)
+        if hasattr(self.hass, "async_create_task"):
+            self.hass.async_create_task(self._async_process_notifications(current))
 
     async def async_shutdown(self) -> None:
         """Close adapter connections and shut down coordinator."""

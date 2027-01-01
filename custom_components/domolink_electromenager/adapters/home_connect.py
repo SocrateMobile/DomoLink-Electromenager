@@ -138,6 +138,7 @@ class HomeConnectAdapter(BaseApplianceAdapter):
         self._sse_connected: bool = False
         self._last_sse_activity: float = 0.0
         self._last_full_rest_sync: float = 0.0
+        self._active_events: dict[str, dict[str, Any]] = {}
 
     def _base_url(self) -> str:
         if self.config.get(CONF_USE_LOCAL) and self.config.get(CONF_HOST):
@@ -431,11 +432,24 @@ class HomeConnectAdapter(BaseApplianceAdapter):
             if dev is None:
                 return
             changed = False
+            ev_store = self._active_events.setdefault(ha_id, {})
+            dishwasher_event_keys = {
+                "Dishcare.Dishwasher.Event.RinseAidLack",
+                "Dishcare.Dishwasher.Event.RinseAidNearlyEmpty",
+                "Dishcare.Dishwasher.Event.SaltLack",
+                "Dishcare.Dishwasher.Event.SaltNearlyEmpty",
+                "Dishcare.Dishwasher.Status.RinseAidLack",
+                "Dishcare.Dishwasher.Status.SaltLack",
+            }
             for item in items:
                 key = str(item.get("key") or "")
                 val = item.get("value")
                 if key == "BSH.Common.Status.OperationState" and val is not None:
-                    dev.state = _OP_STATE_MAP.get(str(val), self.normalize_state(str(val)))
+                    short = str(val).rsplit(".", 1)[-1].lower()
+                    dev.state = _OP_STATE_MAP.get(short, self.normalize_state(short))
+                    changed = True
+                elif key == "BSH.Common.Root.ActiveProgram" and val:
+                    dev.program_name = str(val).rsplit(".", 1)[-1]
                     changed = True
                 elif key == "BSH.Common.Status.DoorState" and val is not None:
                     dev.door_open = str(val).endswith("Open")
@@ -447,7 +461,19 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                     dev.progress_pct = int(val)
                     changed = True
                 elif key == "BSH.Common.Setting.PowerState" and val is not None:
-                    dev.is_on = str(val).endswith(".On")
+                    short_p = str(val).rsplit(".", 1)[-1].lower()
+                    dev.is_on = short_p == "on"
+                    if short_p in ("off", "standby") and dev.state in ("idle", "unknown", ""):
+                        dev.state = "off"
+                    changed = True
+                elif key in dishwasher_event_keys and val is not None:
+                    ev_store[key] = val
+                    status_merged = dict((dev.extra or {}).get("status") or {})
+                    status_merged.update(ev_store)
+                    settings_cur = dict((dev.extra or {}).get("settings") or {})
+                    dev.consumables, dev.alerts = self._extract_consumables_and_alerts(
+                        dev.category, status_merged, {}, settings_cur
+                    )
                     changed = True
             if changed:
                 callback(dev)
@@ -517,6 +543,7 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                     elif line.startswith("data:") and event_type in (
                         "STATUS",
                         "NOTIFY",
+                        "EVENT",
                         "CONNECTED",
                         "DISCONNECTED",
                     ):
@@ -628,8 +655,9 @@ class HomeConnectAdapter(BaseApplianceAdapter):
         target_temp, current_temp, spin_speed, dryness_level = self._extract_domain_options(
             category, options_map, status_map, settings_map
         )
+        merged_status = {**status_map, **self._active_events.get(ha_id, {})}
         consumables, alerts = self._extract_consumables_and_alerts(
-            category, status_map, options_map, settings_map
+            category, merged_status, options_map, settings_map
         )
 
         zones: list[dict[str, Any]] = []
@@ -789,6 +817,14 @@ class HomeConnectAdapter(BaseApplianceAdapter):
             )
         return target_temp, current_temp, spin_speed, dryness_level
 
+    @staticmethod
+    def _is_event_present(val: Any) -> bool:
+        if val is True:
+            return True
+        if isinstance(val, str):
+            return val.rsplit(".", 1)[-1].lower() == "present"
+        return False
+
     def _extract_consumables_and_alerts(
         self,
         category: ApplianceCategory,
@@ -807,12 +843,35 @@ class HomeConnectAdapter(BaseApplianceAdapter):
                         self.build_consumable(f"idos_{idx}", f"i-Dos {idx}", int(level))
                     )
         elif category == ApplianceCategory.DISHWASHER:
-            if status.get("Dishcare.Dishwasher.Status.RinseAidLack") is True:
-                consumables.append(self.build_consumable("rinse_aid", "Liquide de rinçage", 5))
-                alerts.append(self.build_alert("rinse_aid_lack", "warning", "Liquide de rinçage bas"))
-            if status.get("Dishcare.Dishwasher.Status.SaltLack") is True:
-                consumables.append(self.build_consumable("salt", "Sel régénérant", 5))
-                alerts.append(self.build_alert("salt_lack", "warning", "Sel régénérant bas"))
+            rinse_lack = self._is_event_present(
+                status.get("Dishcare.Dishwasher.Event.RinseAidLack")
+            ) or self._is_event_present(
+                status.get("Dishcare.Dishwasher.Status.RinseAidLack")
+            )
+            rinse_low = self._is_event_present(
+                status.get("Dishcare.Dishwasher.Event.RinseAidNearlyEmpty")
+            )
+            if rinse_lack:
+                consumables.append(self.build_consumable("rinse_aid", "Liquide de rinçage", 0))
+                alerts.append(self.build_alert("rinse_aid_lack", "warning", "Liquide de rinçage manquant"))
+            elif rinse_low:
+                consumables.append(self.build_consumable("rinse_aid", "Liquide de rinçage", 10))
+                alerts.append(self.build_alert("rinse_aid_low", "warning", "Liquide de rinçage presque vide"))
+
+            salt_lack = self._is_event_present(
+                status.get("Dishcare.Dishwasher.Event.SaltLack")
+            ) or self._is_event_present(
+                status.get("Dishcare.Dishwasher.Status.SaltLack")
+            )
+            salt_low = self._is_event_present(
+                status.get("Dishcare.Dishwasher.Event.SaltNearlyEmpty")
+            )
+            if salt_lack:
+                consumables.append(self.build_consumable("salt", "Sel régénérant", 0))
+                alerts.append(self.build_alert("salt_lack", "warning", "Sel régénérant manquant"))
+            elif salt_low:
+                consumables.append(self.build_consumable("salt", "Sel régénérant", 10))
+                alerts.append(self.build_alert("salt_low", "warning", "Sel régénérant presque vide"))
         elif category == ApplianceCategory.COFFEE:
             if status.get("ConsumerProducts.CoffeeMaker.Status.WaterTankEmpty") is True:
                 alerts.append(self.build_alert("water_tank_empty", "warning", "Réservoir d'eau vide"))
