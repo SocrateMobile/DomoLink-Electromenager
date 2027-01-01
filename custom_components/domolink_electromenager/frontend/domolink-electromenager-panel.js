@@ -120,14 +120,14 @@ const REMOTE_KEY_LABELS = {
   menu: "☰ Menu",
   setup: "⚙ Réglages",
   info: "ℹ Info",
-  channel_up: "Chaîne +",
-  channel_down: "Chaîne −",
-  ch_up: "Chaîne +",
-  ch_down: "Chaîne −",
-  volume_up: "VOL +",
-  volume_down: "VOL −",
-  vol_up: "VOL +",
-  vol_down: "VOL −",
+  channel_up: "CH+",
+  channel_down: "CH−",
+  ch_up: "CH+",
+  ch_down: "CH−",
+  volume_up: "V+",
+  volume_down: "V−",
+  vol_up: "V+",
+  vol_down: "V−",
   play_pause: "⏯ Lecture",
   mute: "🔇 Muet",
 };
@@ -1624,7 +1624,20 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         .mm-dpad {
           display: flex;
           flex-wrap: wrap;
-          gap: 8px;
+          gap: 10px;
+        }
+        .mm-dpad + .mm-dpad {
+          margin-top: 10px;
+          padding-top: 10px;
+          border-top: 1px solid rgba(148, 163, 184, 0.14);
+        }
+        .mm-remote-btn {
+          font-size: 1rem;
+          font-weight: 700;
+          padding: 11px 16px;
+          min-width: 58px;
+          min-height: 44px;
+          letter-spacing: 0.01em;
         }
         .control-grid {
           display: grid;
@@ -2476,16 +2489,32 @@ class DomoLinkElectromenagerPanel extends HTMLElement {
         </div>
       ` : ""}
 
-      ${isMultimedia && remoteKeys.length > 0 ? `
+      ${isMultimedia && remoteKeys.length > 0 ? (() => {
+        const primaryOrder = ["vol_up", "volume_up", "vol_down", "volume_down", "ch_up", "channel_up", "ch_down", "channel_down", "mute", "play_pause"];
+        const navOrder = ["up", "down", "left", "right", "select", "enter", "ok", "back"];
+        const navSet = new Set(navOrder);
+        const primaryKeys = [
+          ...primaryOrder.filter((k) => remoteKeys.includes(k)),
+          ...remoteKeys.filter((k) => !primaryOrder.includes(k) && !navSet.has(k)),
+        ];
+        const navKeys = navOrder.filter((k) => remoteKeys.includes(k));
+        return `
         <div class="panel-box">
           <h4>Télécommande &amp; Navigation OSD</h4>
+          ${primaryKeys.length > 0 ? `
           <div class="mm-dpad">
-            ${remoteKeys.map((k) => `
-              <button class="btn modal-cmd-key" data-key="${esc(k)}">${esc(REMOTE_KEY_LABELS[k] || k)}</button>
+            ${primaryKeys.map((k) => `
+              <button class="btn mm-remote-btn modal-cmd-key" data-key="${esc(k)}">${esc(REMOTE_KEY_LABELS[k] || k)}</button>
             `).join("")}
-          </div>
-        </div>
-      ` : ""}
+          </div>` : ""}
+          ${navKeys.length > 0 ? `
+          <div class="mm-dpad">
+            ${navKeys.map((k) => `
+              <button class="btn mm-remote-btn modal-cmd-key" data-key="${esc(k)}">${esc(REMOTE_KEY_LABELS[k] || k)}</button>
+            `).join("")}
+          </div>` : ""}
+        </div>`;
+      })() : ""}
 
       ${app.category === "robot_vacuum" ? `
         <div class="panel-box">

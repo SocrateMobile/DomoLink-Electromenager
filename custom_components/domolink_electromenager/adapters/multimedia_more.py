@@ -859,6 +859,11 @@ _ATV_CLIENT_NAME = "DomoLink"
 _ATV_TIMEOUT = 8.0
 
 _ATV_KEYS: dict[str, str] = {
+    "vol_up": "VOLUME_UP",
+    "vol_down": "VOLUME_DOWN",
+    "ch_up": "CHANNEL_UP",
+    "ch_down": "CHANNEL_DOWN",
+    "mute": "MUTE",
     "up": "DPAD_UP",
     "down": "DPAD_DOWN",
     "left": "DPAD_LEFT",
@@ -868,8 +873,6 @@ _ATV_KEYS: dict[str, str] = {
     "home": "HOME",
     "menu": "MENU",
     "info": "INFO",
-    "ch_up": "CHANNEL_UP",
-    "ch_down": "CHANNEL_DOWN",
 }
 
 _ATV_COMMAND_KEYS: dict[str, str] = {
